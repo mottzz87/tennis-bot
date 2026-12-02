@@ -638,6 +638,37 @@ function registerHandlers(bot) {
     const platforms = await getPlatformsForBot(bot)
     await monitorApi('POST', '/api/run', { platforms })
   })
+
+  // 放号指定抢单（PR #34）：/pool 生成并推送候选池（带 🎯 指定按钮）；/targets 查看当前指定名单
+  bot.onText(/\/pool/, async (msg) => {
+    if (!isAdmin(msg)) return
+    try {
+      const res = await monitorApi('POST', '/api/release/pool', {})
+      await bot.sendMessage(msg.chat.id, res.data?.success
+        ? '🎯 正在生成放号候选池，完成后会推送带 🎯 按钮的消息，点选你要抢的场次（12:00 只抢已指定的）。'
+        : `❌ 候选池生成未触发：${res.data?.message || '未知错误'}`)
+    } catch (e) {
+      await bot.sendMessage(msg.chat.id, `❌ 候选池生成失败: ${e.message}`)
+    }
+  })
+
+  bot.onText(/\/targets/, async (msg) => {
+    if (!isAdmin(msg)) return
+    try {
+      const res = await monitorApi('GET', '/api/release/targets')
+      const d = res.data || {}
+      const targets = d.targets || []
+      const lines = targets.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${t.place || ''}${t.court || ''}`)
+      const poolText = d.pool
+        ? `候选池：${d.pool.count} 个`
+        : '候选池：尚未生成（发 /pool 生成）'
+      await bot.sendMessage(msg.chat.id,
+        `🎯 *放号指定名单（${d.month || ''}）*\n━━━━━━━━━━━━━━\n已指定 ${targets.length} 个${targets.length ? `：\n${lines.join('\n')}` : '（一个都没指定，12:00 不会自动抢）'}\n${poolText}`,
+        { parse_mode: 'Markdown' })
+    } catch (e) {
+      await bot.sendMessage(msg.chat.id, `❌ 获取指定名单失败: ${e.message}`)
+    }
+  })
   
   bot.onText(/\/pause/, async (msg) => {
     if (!isAdmin(msg)) return
@@ -1382,6 +1413,63 @@ function registerHandlers(bot) {
           console.warn('[push_toggle] 更新按钮失败:', e.message)
         }
         await bot.answerCallbackQuery(query.id, { text: enabled ? `🔔 这批推送已开启（${res.data.count} 个空位）` : `🔕 这批推送已关闭（${res.data.count} 个空位）` })
+      } catch (e) {
+        await bot.answerCallbackQuery(query.id, { text: '❌ 操作失败' })
+      }
+      return
+    }
+
+    // --- 放号指定抢单：清空指定（monitor 池子汇总消息上的按钮；全部移入存档） ---
+    if (data === 'rtg_clear') {
+      try {
+        const res = await monitorApi('POST', '/api/release/targets/clear')
+        if (!res.data?.success) {
+          await bot.answerCallbackQuery(query.id, { text: '❌ 清空失败' })
+          return
+        }
+        try {
+          await bot.editMessageText(`🎯 已指定 0 个（已清空 ${res.data.cleared} 个，移入存档）`, {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id,
+            reply_markup: { inline_keyboard: [[{ text: '🗑️ 清空指定', callback_data: 'rtg_clear' }]] }
+          })
+        } catch (e) {
+          console.warn('[rtg_clear] 更新消息失败:', e.message)
+        }
+        await bot.answerCallbackQuery(query.id, { text: `🗑️ 已清空指定（${res.data.cleared} 个）` })
+      } catch (e) {
+        await bot.answerCallbackQuery(query.id, { text: '❌ 操作失败' })
+      }
+      return
+    }
+
+    // --- 放号指定抢单：🎯 切换指定（monitor 候选池消息上的按钮；monitor 不 polling，回调先到这里再转发 monitor） ---
+    if (data.startsWith('rtg_')) {
+      const token = data.replace('rtg_', '')
+      try {
+        const res = await monitorApi('POST', '/api/release/targets/toggle', { id: token })
+        if (!res.data?.success) {
+          await bot.answerCallbackQuery(query.id, { text: '⚠️ 池子已过期，请发 /pool 重新生成' })
+          return
+        }
+        const designated = res.data.designated
+        const rows = query.message.reply_markup?.inline_keyboard || []
+        const newRows = rows.map(row => row.map(btn => {
+          if (btn.callback_data !== data) return btn
+          const text = designated
+            ? (btn.text.includes('🎯✓') ? btn.text : btn.text.replace('🎯', '🎯✓'))
+            : btn.text.replace('🎯✓', '🎯')
+          return { ...btn, text }
+        }))
+        try {
+          await bot.editMessageReplyMarkup({ inline_keyboard: newRows }, {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id
+          })
+        } catch (e) {
+          console.warn('[rtg] 更新按钮失败:', e.message)
+        }
+        await bot.answerCallbackQuery(query.id, { text: designated ? `🎯 已指定（共 ${res.data.count} 个）` : `已取消指定（共 ${res.data.count} 个）` })
       } catch (e) {
         await bot.answerCallbackQuery(query.id, { text: '❌ 操作失败' })
       }
