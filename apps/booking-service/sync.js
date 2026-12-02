@@ -12,13 +12,20 @@
  * - 安全阀：官网列表为空但本地还有未来 edogawa 记录时，拒绝删除
  *   （suspectEmpty=true）— 空列表更可能是页面改版/解析失效，而不是
  *   用户一夜之间取消了全部预约。新增不受影响（本来也没有）。
+ * - 回填：uid 两边都有的记录，本地金额字段（facilityFee/lightingFee/
+ *   totalFee）为 null/缺失而官网侧有值时，补官网值。只补缺不覆盖 —
+ *   本地已有非 null 值一律不动。API 预订路径不取金额（fee=null），
+ *   就靠这条对账把金额补回来。
  * 调用方保证：只有官网抓取成功时才调用本函数对账并落盘；抓取失败整轮跳过。
  */
+const FEE_FIELDS = ['facilityFee', 'lightingFee', 'totalFee']
+
 function reconcileBookedSlots(localRecords, siteRecords, todayKey) {
   const locals = Array.isArray(localRecords) ? localRecords : []
   const sites = Array.isArray(siteRecords) ? siteRecords : []
   const siteUids = new Set(sites.map(r => r.uid))
   const localUids = new Set(locals.map(r => r.uid))
+  const siteByUid = new Map(sites.map(r => [r.uid, r]))
 
   const added = sites.filter(r => !localUids.has(r.uid))
 
@@ -32,8 +39,24 @@ function reconcileBookedSlots(localRecords, siteRecords, todayKey) {
     : futureLocalEdogawa.filter(r => !siteUids.has(r.uid))
   const removedUids = new Set(removed.map(r => r.uid))
 
-  const next = locals.filter(r => !removedUids.has(r.uid)).concat(added)
-  return { added, removed, next, suspectEmpty }
+  const backfilled = []
+  const kept = locals
+    .filter(r => !removedUids.has(r.uid))
+    .map(r => {
+      const site = siteByUid.get(r.uid)
+      if (!site) return r
+      const patch = {}
+      for (const f of FEE_FIELDS) {
+        if (r[f] == null && site[f] != null) patch[f] = site[f]
+      }
+      if (!Object.keys(patch).length) return r
+      const merged = { ...r, ...patch }
+      backfilled.push(merged)
+      return merged
+    })
+
+  const next = kept.concat(added)
+  return { added, removed, next, suspectEmpty, backfilled }
 }
 
 module.exports = { reconcileBookedSlots }
