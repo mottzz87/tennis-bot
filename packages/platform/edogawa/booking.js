@@ -21,7 +21,7 @@ const {
   addDaysJst,
   daysToEndOfNextMonth
 } = require('./flow')
-const { submitViaApi } = require('./api-submit')
+const { submitViaApi, postTimeNext } = require('./api-submit')
 
 // 当天放号时刻（JST，毫秒时间戳），来自 RELEASE_REMINDER.OPEN_AT（默认 12:00）
 // 注意：parseHHMM 返回 [h, mi] 数组（或 null），不是 { h, m }。
@@ -1080,6 +1080,40 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
         timeUrl = await getBatchTimePageUrl(req, adapter, batch, platformConfig)
       } else if (attempt === 1) {
         console.log(`[edogawa] 预热批次 #${attempt}（${batchLabel}）：使用预热常驻的时间选择页`)
+      }
+      // 全接口链优先（2026-12-02 追加）：时间页→详情页一跳也走 HTTP
+      // （postTimeNext：GET 时间页 → 收割选格 → POST SelectTime/Next →
+      // GET 详情页），详情页提交走 submitViaApi({ html })。时间页与详情页
+      // 是 2026-11-12 放号高压下最容易卡死的两页（整页加载/渲染/填表），
+      // 接口链只传字段数据。任一步失败都落回下面的浏览器链（选格分类、
+      // 尚未开放的 2 秒重试、UI 填表回退全部沿用既有逻辑），不中断批量。
+      // 批次恒为 1 个时段（BATCH_SLOTS_PER_APPLICATION=1）；多时段批次
+      // 防御性地直接走浏览器链。
+      if (batch.length === 1) {
+        const slot = batch[0]
+        const hop = await postTimeNext({ req, timeUrl, slot })
+        if (hop.ok) {
+          const api = await submitViaApi({ req, html: hop.html, platformConfig })
+          if (api.ok) {
+            console.log(`[edogawa] API 全链成功（时间页跳 + 直提）: ${batchLabel}`)
+            let apiFee = null
+            if (api.completeUrl) {
+              await page.goto(api.completeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+              apiFee = await extractFee(page)
+            }
+            console.log(`[edogawa] 预热批量抢场成功（第 ${attempt} 次）: ${batchLabel}`, apiFee ? `费用 ${apiFee.total ?? '-'}円` : '')
+            return {
+              success: true,
+              message: `已提交预约: ${batchLabel}`,
+              fee: apiFee,
+              booked: [slot],
+              dropped: []
+            }
+          }
+          console.log(`[edogawa] API 直提（html）未成功（${api.stage}: ${api.message}），回退浏览器路径`)
+        } else {
+          console.log(`[edogawa] API 时间页跳未成功（${hop.stage}: ${hop.message}），回退浏览器路径`)
+        }
       }
       if (!page.url().includes('AvailabilityCheckApplySelectTime')) {
         await page.goto(timeUrl, { waitUntil: 'domcontentloaded' })

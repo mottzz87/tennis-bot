@@ -41,10 +41,43 @@
  *   同意条款 checkbox 置为已勾选。
  * - 本模块只被放号路径（booking.js 的 bookOneBatch）调用；日常 bookSlot
  *   的 UI 路径与匿名扫描完全不经过这里。
+ *
+ * 2026-12-02 追加「时间页 → 详情页」一跳的接口化（postTimeNext）与两处实测修正：
+ * - 时间页（AvailabilityCheckApplySelectTime）是 Vue 应用，「次へ進む」不是
+ *   表单提交，而是 next() 方法：new FormData(document.forms.myform) +
+ *   append('token', 'null')（页面无 recaptcha，token 恒为 undefined→"null"，
+ *   与站点其它 Next 的 token='null' 约定一致），axios POST
+ *   AvailabilityCheckApplySelectTime/Next → JSON
+ *   {"Result":"Ok","Information":"./AvailabilityCheckApplyDetail"}，
+ *   浏览器再 GET Information 指向的详情页。只读探针（2026-12-02，谷河内
+ *   2026-12-04）实测：urlencoded POST 同样被接受，返回的详情页字段结构
+ *   与浏览器到达的详情页一致（Reservation 字段齐、token 有）。
+ * - 收割陷阱：站点 SSR HTML 里部分 input 带 Vue 的 :value="data.…"/"model.…"
+ *   绑定属性且排在真 value 之前。attrOf 若用 \b 匹配会先命中 :value 读到
+ *   表达式字符串（时间页 782 个字段、详情页 13 个字段中招，含 IsSelected /
+ *   Status / SelectedPurposes / PurposeName），payload 全是垃圾值，服务端
+ *   500（探针 #1 实测）。attrOf/hasAttr 因此锚定「属性名前必须是空白」。
+ *   浏览器 page.content() 是 hydration 后的 DOM（绑定已被 Vue 解析掉），
+ *   不受影响；裸 GET 的 SSR HTML 必须靠这个锚定。
+ * - 裸 GET 的详情页与 hydrated DOM 还有一处结构差异：同意条款在裸 SSR
+ *   里根本不是 <input>——<b-form-checkbox> 元素本身带 name/value 属性、
+ *   文本即 label，真 input 要水合后才生成（2026-12-02 活体复核实测）；
+ *   parseDetailForm 因此把带 name 的 b-form-checkbox/radio 元素本身也
+ *   登记为勾选框。parseLabels 另把 b-form 块当作 label 来源（防御性，
+ *   覆盖内嵌 input 的变体）。hydration 后 b-form 标签会被 BootstrapVue
+ *   换成真正的 label/input，两边互不干扰。
+ * - Next 成功判定（第二次真实实测修正）：详情页 Next 经 context.request
+ *   发出时，服务端返回的是 JSON {"Result":"Ok","Information":
+ *   "./AvailabilityCheckApplyComplete"}，响应 URL 停在 /Next 不跳转。
+ *   只认最终 URL 会把成功误判成失败（实测已订成却报 stage=next）。判定
+ *   改为：先解析 JSON（Result=Ok 且 Information 含完成页路径 → 成功，
+ *   completeUrl 按站点约定把 Information 解析到 /user/ 下再 absolutize），
+ *   不命中再退回 URL 判定。
  */
-const { decodeEntities } = require('./flow')
+const { decodeEntities, normalizeName } = require('./flow')
 
 const DETAIL_PATH = '/user/AvailabilityCheckApplyDetail'
+const TIME_NEXT_PATH = '/user/AvailabilityCheckApplySelectTime/Next'
 const AGREE_LABEL_PART = 'すべての注意事項を確認し、同意します'
 const DEFAULT_PURPOSE_LABEL = 'テニス（硬・軟式）'
 const DEFAULT_EVENT_NAME = 'テニス練習'
@@ -65,16 +98,19 @@ function stripTags(html) {
   return String(html || '').replace(/<[^>]*>/g, '')
 }
 
-// 取某个标签字符串里指定属性的值（双/单引号都认）；无此属性返回 null
+// 取某个标签字符串里指定属性的值（双/单引号都认）；无此属性返回 null。
+// 属性名锚定「前一个字符是空白或行首」：站点 SSR HTML 里有 Vue 的
+// :value="data.…"/"model.…" 绑定属性排在真 value 之前，用 \b 匹配会先
+// 命中 :value 读到表达式字符串（2026-12-02 探针 #1 因此 POST 时间页 500）。
 function attrOf(tag, name) {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i')
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i')
   const m = String(tag).match(re)
   if (!m) return null
   return decodeFormValue(m[1] !== undefined ? m[1] : m[2])
 }
 
 function hasAttr(tag, name) {
-  return new RegExp(`\\b${name}(\\s*=|\\s|/?>)`, 'i').test(String(tag))
+  return new RegExp(`(?:^|\\s)${name}(\\s*=|\\s|/?>)`, 'i').test(String(tag))
 }
 
 // 解析全部 <label>：for 关联（id → 文案）与内嵌 input（键 = id 或 name|value）
@@ -94,6 +130,21 @@ function parseLabels(html) {
       const key = id || `${attrOf(inp[0], 'name')}|${attrOf(inp[0], 'value')}`
       if (key) wrapped.set(key, text)
     }
+  }
+  // 防御性：若某页面的 <b-form-checkbox> 块内嵌了真 input（无 <label>
+  // 元素），把块文本也当作 label 来源（按 input 的 id 与 name|value 双键
+  // 登记，与 labelForInput 的查找顺序对齐）。实测的详情页同意条款是元素
+  // 本身带 name/value（无内嵌 input），由 parseDetailForm 直接登记；
+  // hydration 后的 DOM 里没有这些标签，不会干扰。
+  const bfRe = /<b-form-(?:checkbox|radio)\b[^>]*>([\s\S]*?)<\/b-form-(?:checkbox|radio)>/gi
+  while ((m = bfRe.exec(html)) !== null) {
+    const text = stripTags(m[1]).replace(/\s+/g, ' ').trim()
+    const inp = m[1].match(/<input\b[^>]*>/i)
+    if (!inp || !text) continue
+    const id = attrOf(inp[0], 'id')
+    if (id && !wrapped.has(id)) wrapped.set(id, text)
+    const key = `${attrOf(inp[0], 'name')}|${attrOf(inp[0], 'value')}`
+    if (!wrapped.has(key)) wrapped.set(key, text)
   }
   return { byFor, wrapped }
 }
@@ -150,6 +201,33 @@ function parseDetailForm(html) {
       continue
     }
     entries.push([name, value ?? ''])
+  }
+
+  // 裸 SSR 专用：<b-form-checkbox>/<b-form-radio> 元素本身带 name/value
+  // 属性、文本内容即 label，真 <input> 要 Vue 水合后才生成（2026-12-02
+  // 活体复核实测：同意条款 AvailabilityDetailModel.IsCheckedNotes 就是
+  // 这种形态，裸 HTML 里只有它后面的 hidden false 副本是 input）。
+  // 把这类元素登记为勾选框；水合 DOM 里没有 b-form 标签，不受影响。
+  const bfRe = /<b-form-(checkbox|radio)\b[^>]*>([\s\S]*?)<\/b-form-\1>/gi
+  while ((m = bfRe.exec(text)) !== null) {
+    const openTag = m[0].slice(0, m[0].indexOf('>') + 1)
+    const name = attrOf(openTag, 'name')
+    if (!name) continue
+    const value = attrOf(openTag, 'value') ?? 'on'
+    const label = decodeFormValue(stripTags(m[2])).replace(/\s+/g, ' ').trim()
+    const checked = hasAttr(openTag, 'checked')
+    if (m[1].toLowerCase() === 'checkbox') {
+      if (!checkboxes.some(c => c.name === name && c.value === value)) {
+        checkboxes.push({ name, value, label, checked })
+      }
+      if (checked) entries.push([name, value])
+    } else {
+      if (!radioGroups[name]) radioGroups[name] = []
+      if (!radioGroups[name].some(o => o.value === value)) {
+        radioGroups[name].push({ value, label, checked })
+      }
+      if (checked) entries.push([name, value])
+    }
   }
 
   // <select>：取 selected 的 option（无则第一个）
@@ -286,45 +364,338 @@ function buildPayloads(harvest, opts = {}) {
   }
 }
 
-// Validate 响应解析：站点有双重 JSON 编码的先例（SelectDays/Next），两种都认
-function parseValidateResponse(text) {
-  const raw = String(text || '')
+// 站点响应 JSON 解析：有双重 JSON 编码的先例（SelectDays/Next），两种都认
+function parseJsonLoose(text) {
   let obj = null
-  try { obj = JSON.parse(raw) } catch { /* 非 JSON */ }
+  try { obj = JSON.parse(String(text || '')) } catch { /* 非 JSON */ }
   if (typeof obj === 'string') {
     try { obj = JSON.parse(obj) } catch { obj = null }
   }
-  if (!obj || typeof obj !== 'object') {
-    return { ok: false, result: null, message: `Validate 响应无法解析: ${raw.slice(0, 120)}` }
+  return obj && typeof obj === 'object' ? obj : null
+}
+
+// 站点 { Result, Information } 响应解析（Validate / 两个 Next 共用）。
+// Information 可能是对象（{Message, MessageId}）或字符串（完成页路径 /
+// 错误文案），原样带回，由调用方按场景解释。
+function parseResultResponse(text) {
+  const obj = parseJsonLoose(text)
+  if (!obj) {
+    return { ok: false, result: null, information: null, message: `响应无法解析: ${String(text || '').slice(0, 120)}` }
   }
   const info = obj.Information
-  const message = (info && (info.Message || info.MessageId)) || obj.Message || obj.MessageId || ''
+  const message = typeof info === 'string'
+    ? info
+    : (info && (info.Message || info.MessageId)) || obj.Message || obj.MessageId || ''
   return {
     ok: obj.Result === 'Ok',
     result: obj.Result || null,
+    information: info ?? null,
     message: String(message).slice(0, 200)
   }
+}
+
+// Validate 响应解析（保持既有返回形状）
+function parseValidateResponse(text) {
+  const r = parseResultResponse(text)
+  if (!r.result && !r.information && r.message.startsWith('响应无法解析')) {
+    return { ok: false, result: null, message: `Validate ${r.message}` }
+  }
+  return { ok: r.ok, result: r.result, message: r.message }
 }
 
 function isCompleteUrl(url) {
   return String(url || '').includes('AvailabilityCheckApplyComplete')
 }
 
+// 把响应里的相对路径（./X、../X、裸文件名）解析成站点内路径（/user/...）。
+// 与 flow.js / booking.js 既有的 timePath 处理约定一致。
+function resolveSitePath(rel) {
+  const s = String(rel || '')
+  if (!s) return ''
+  if (/^https?:\/\//i.test(s)) {
+    try { return new URL(s).pathname + new URL(s).search } catch { return s }
+  }
+  if (s.startsWith('/')) return s
+  if (s.startsWith('./')) return '/user/' + s.slice(2)
+  if (s.startsWith('../')) return '/user/' + s.slice(3)
+  return '/user/' + s
+}
+
+// ---------- 时间页收割与选格（纯函数，可单测） ----------
+
+// 通用表单收割：按浏览器提交语义取全部命名 input（文档序、同名保留；
+// checkbox/radio 只收已勾选的；submit/button 等不收）。详情页收割
+// （parseDetailForm）带 label/用途等专用逻辑，不复用这里。
+function harvestFormEntries(html) {
+  const entries = []
+  const inputRe = /<input\b[^>]*>/gi
+  let m
+  while ((m = inputRe.exec(html)) !== null) {
+    const tag = m[0]
+    const name = attrOf(tag, 'name')
+    if (!name) continue
+    const type = (attrOf(tag, 'type') || 'text').toLowerCase()
+    const value = attrOf(tag, 'value')
+    if (['submit', 'button', 'image', 'reset', 'file'].includes(type)) continue
+    if (type === 'checkbox' || type === 'radio') {
+      if (hasAttr(tag, 'checked')) entries.push([name, value ?? 'on'])
+      continue
+    }
+    entries.push([name, value ?? ''])
+  }
+  // <select> / <textarea> 与 parseDetailForm 同语义（时间页实测没有，
+  // 留着防站点改版）
+  const selectRe = /<select\b[^>]*>([\s\S]*?)<\/select>/gi
+  while ((m = selectRe.exec(html)) !== null) {
+    const openTag = m[0].slice(0, m[0].indexOf('>') + 1)
+    const name = attrOf(openTag, 'name')
+    if (!name) continue
+    const optRe = /<option\b[^>]*>/gi
+    let om
+    let first = null
+    let chosen = null
+    while ((om = optRe.exec(m[1])) !== null) {
+      const v = attrOf(om[0], 'value') ?? ''
+      if (first === null) first = v
+      if (hasAttr(om[0], 'selected')) chosen = v
+    }
+    entries.push([name, chosen ?? first ?? ''])
+  }
+  const taRe = /<textarea\b[^>]*>([\s\S]*?)<\/textarea>/gi
+  while ((m = taRe.exec(html)) !== null) {
+    const openTag = m[0].slice(0, m[0].indexOf('>') + 1)
+    const name = attrOf(openTag, 'name')
+    if (!name) continue
+    entries.push([name, decodeFormValue(m[1])])
+  }
+  return entries
+}
+
+// 时间页 SSR 模型（与 flow.parseTimePage / selectTimeCells 同一嵌入格式）
+function parseTimeModel(html) {
+  const m = String(html || '').match(/model: JSON\.parse\("((?:[^"\\]|\\.)*)"\)/)
+  if (!m) return null
+  try {
+    return JSON.parse(JSON.parse(`"${m[1]}"`))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 收割时间页表单。浏览器提交的是 document.forms.myform 的 FormData，
+ * 因此收割范围限定在 name="myform" 的 form 内（找不到时退回整页）。
+ * 返回 { token, entries, model }（model 为 SSR 模型，解析失败为 null）。
+ */
+function parseTimePageForm(html) {
+  const text = String(html || '')
+  let scope = text
+  const formRe = /<form\b[^>]*>/gi
+  let m
+  while ((m = formRe.exec(text)) !== null) {
+    if (attrOf(m[0], 'name') === 'myform') {
+      const end = text.indexOf('</form>', formRe.lastIndex)
+      scope = end >= 0 ? text.slice(m.index, end) : text.slice(m.index)
+      break
+    }
+  }
+  const entries = harvestFormEntries(scope)
+  let token = null
+  for (const [k, v] of entries) {
+    if (k === '__RequestVerificationToken') { token = v; break }
+  }
+  return { token, entries, model: parseTimeModel(text) }
+}
+
+// --- 选格辅助：booking.js 中 toHHMM / parseCourts / buildExpectedSchedule /
+// --- courtLetter 的纯函数副本。selectTimeCells 在浏览器 DOM 里跑同一套
+// --- 语义，这里的模型版必须与它对齐（测试钉住），改一处要同步另一处。
+
+function toHHMM(timeStr) {
+  const s = String(timeStr || '').replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+  const mm = s.match(/(\d{1,2})\s*[:：]?\s*(\d{2})?/)
+  if (!mm) return NaN
+  return Number(mm[1]) * 100 + Number(mm[2] || 0)
+}
+
+function courtLetterOf(court) {
+  const name = String(court || '')
+  const m1 = name.match(/([Ａ-Ｚ])(?=面)/)
+  if (m1) return String.fromCharCode(m1[1].charCodeAt(0) - 0xFEE0)
+  const m2 = name.match(/([A-Z])(?=面)/)
+  if (m2) return m2[1]
+  return name.slice(0, 1) || '?'
+}
+
+function parseCourts(courtsStr) {
+  const s = String(courtsStr || '')
+  if (!s) return []
+  const groups = []
+  const re = /(\d+(?:\.\d+)?)?([^\d])/g
+  let m
+  while ((m = re.exec(s)) !== null) {
+    groups.push({ letter: m[2], hours: m[1] ? Number(m[1]) : 1 })
+  }
+  return groups
+}
+
+function buildExpectedSchedule(startH, endH, courtGroups) {
+  const expected = {}
+  let cur = startH
+  for (const g of courtGroups) {
+    for (let i = 0; i < g.hours; i++) {
+      expected[cur] = g.letter
+      cur += 100
+    }
+  }
+  const totalHours = (endH - startH) / 100
+  if (Object.keys(expected).length !== totalHours) return null
+  return expected
+}
+
+/**
+ * 在时间页 SSR 模型上复刻 booking.js selectTimeCells 的选格判定：
+ *   - 候选 = Status 'vacant' 且 [TimeFrom, TimeTo] ⊆ [start, end] 的格子；
+ *   - 有 courts 拼接序列 → 逐小时按期望字母选覆盖该整小时的最大跨度格；
+ *   - 无序列 → 面名精确命中（归一化）优先，否则全部候选。
+ * entryNames 是收割到的字段名集合：与 DOM 版一样，只有对应 IsSelected
+ * input 存在的 pick 才计入 selected。
+ * 返回形状与 selectTimeCells 对齐（ok/selected/expectedCount/missing/
+ * selectedCells/log），另带 picks（含 fi/ti/pi/ci 与 input 名）。
+ */
+function selectModelCells(model, slotData, entryNames) {
+  const startH = toHHMM(slotData && slotData.start)
+  const endH = toHHMM(slotData && slotData.end)
+  const courtNorm = normalizeName(slotData && slotData.court)
+  const expected = buildExpectedSchedule(startH, endH, parseCourts(slotData && slotData.courts))
+  const list = (model && model.AvailabilityTime && model.AvailabilityTime.FacilityList) || []
+  const spanOf = c => Number(c.TimeTo) - Number(c.TimeFrom)
+  const candidates = []
+  for (let fi = 0; fi < list.length; fi++) {
+    const tables = list[fi].Tables || []
+    for (let ti = 0; ti < tables.length; ti++) {
+      const places = tables[ti].Places || []
+      for (let pi = 0; pi < places.length; pi++) {
+        const p = places[pi]
+        const placeNorm = normalizeName(p.ObjectName)
+        const cells = p.Cells || []
+        for (let ci = 0; ci < cells.length; ci++) {
+          const c = cells[ci]
+          if (c.Status !== 'vacant') continue
+          if (Number(c.TimeFrom) < startH || Number(c.TimeTo) > endH) continue
+          candidates.push({ fi, ti, pi, ci, c, placeNorm, letter: courtLetterOf(p.ObjectName) })
+        }
+      }
+    }
+  }
+
+  const pick = []
+  const missing = []
+  if (expected) {
+    const byHour = {}
+    for (const e of candidates) {
+      const ownerHour = Math.floor(Number(e.c.TimeFrom) / 100) * 100
+      if (!expected[ownerHour]) continue
+      if (e.letter !== expected[ownerHour]) continue
+      if (Number(e.c.TimeFrom) > ownerHour || Number(e.c.TimeTo) < ownerHour + 100) continue
+      if (!byHour[ownerHour] || spanOf(e.c) > spanOf(byHour[ownerHour].c)) byHour[ownerHour] = e
+    }
+    for (const h of Object.keys(expected).map(Number).sort((a, b) => a - b)) {
+      if (byHour[h]) pick.push(byHour[h])
+      else missing.push({ hour: h, letter: expected[h] })
+    }
+  } else {
+    const exacts = candidates.filter(e => courtNorm && e.placeNorm === courtNorm)
+    pick.push(...(exacts.length ? exacts : candidates))
+  }
+
+  let selected = 0
+  const log = []
+  const picks = pick.map(e => {
+    const name = `AvailabilityTime.FacilityList[${e.fi}].Tables[${e.ti}].Places[${e.pi}].Cells[${e.ci}].IsSelected`
+    const has = !entryNames || entryNames.has(name)
+    if (has) { selected++; log.push(`${e.letter} ${e.c.TimeFrom}-${e.c.TimeTo}`) }
+    return { ...e, name }
+  })
+  const selectedCells = pick.map(e => ({ letter: e.letter, from: Number(e.c.TimeFrom), to: Number(e.c.TimeTo) }))
+  return {
+    ok: selected > 0,
+    selected,
+    expectedCount: expected ? Object.keys(expected).length : 0,
+    missing,
+    selectedCells,
+    log,
+    picks
+  }
+}
+
+/**
+ * 由时间页收割结果构造 SelectTime/Next 的 payload（URLSearchParams）：
+ * 收割条目原样 + 目标格子的 IsSelected 置 'True' + token='null'
+ * （Vue next() 的 append，见文件头注释）。
+ * 收割不全（无 token / 无 SSR 模型 / 无 IsSelected 字段）→
+ * { ok:false, kind:'harvest' }；选格不完整（勾不上或拼接缺格）→
+ * { ok:false, kind:'select' }，由调用方回退浏览器链做权威分类
+ * （尚未开放 / 已被约满），不在这里硬判。
+ */
+function buildTimeNextPayload(harvest, slotData) {
+  const problems = []
+  if (!harvest || !harvest.token) problems.push('未收割到 __RequestVerificationToken')
+  if (!harvest || !harvest.model) problems.push('未收割到时间页 SSR 模型')
+  const entryNames = new Set((harvest && harvest.entries ? harvest.entries : []).map(([k]) => k))
+  if (![...entryNames].some(k => k.endsWith('.IsSelected'))) problems.push('未收割到 IsSelected 字段')
+  if (problems.length) return { ok: false, kind: 'harvest', reason: problems.join('；'), problems }
+
+  const sel = selectModelCells(harvest.model, slotData, entryNames)
+  const complete = sel.ok && (sel.expectedCount === 0 || sel.selected === sel.expectedCount)
+  if (!complete) {
+    return {
+      ok: false,
+      kind: 'select',
+      reason: sel.selected === 0
+        ? '未找到匹配的空闲时段'
+        : `时段勾选不完整（${sel.selected}/${sel.expectedCount}）`,
+      selection: sel
+    }
+  }
+
+  const pickNames = new Set(sel.picks.filter(p => entryNames.has(p.name)).map(p => p.name))
+  const payload = new URLSearchParams()
+  for (const [k, v] of harvest.entries) {
+    payload.append(k, pickNames.has(k) ? 'True' : v)
+  }
+  payload.append('token', 'null')
+  return {
+    ok: true,
+    payload,
+    selection: sel,
+    meta: {
+      fieldCount: harvest.entries.length,
+      selected: sel.selected,
+      expectedCount: sel.expectedCount,
+      selectedCells: sel.selectedCells
+    }
+  }
+}
+
 // ---------- 提交编排（非纯函数：走调用方给的 req + 当前详情页） ----------
 
 /**
- * API 直提一次申请。
+ * API 直提一次申请。详情页 HTML 两个来源等价：
+ *   { req, page } —— 浏览器已停在详情页，读 page.content()（hydrated DOM）；
+ *   { req, html } —— postTimeNext 经 HTTP 拿到的详情页（SSR HTML）。
  * @param {Function} req - booking.js 的 createReq 产物（同 context，共享 cookie）
- * @param {Page} page - 当前停在详情页的页面（只读它的 HTML，不驱动表单）
+ * @param {Page} [page] - 当前停在详情页的页面（只读它的 HTML，不驱动表单）
+ * @param {string} [html] - 详情页 HTML（与 page 二选一，优先）
  * @param {Object} platformConfig - BOOK_PEOPLE / BOOK_EVENT_NAME / BOOK_PURPOSE
  * @returns {Promise<{ok:true, completeUrl:string} | {ok:false, stage:string, message:string}>}
  *   stage: harvest | validate | next | exception —— 任一失败都可安全回退 UI 路径
  *   （失败时页面仍停在详情页，未产生提交；Next 已发出但结果不明的情况与 UI
  *   路径的「结果无法确认」同级，后续由官网预约同步对账兜底）。
  */
-async function submitViaApi({ req, page, platformConfig = {} }) {
+async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
   try {
-    const html = await page.content()
+    const html = htmlArg != null ? String(htmlArg) : await page.content()
     const harvest = parseDetailForm(html)
     const built = buildPayloads(harvest, {
       people: platformConfig.BOOK_PEOPLE != null ? String(platformConfig.BOOK_PEOPLE) : undefined,
@@ -355,11 +726,27 @@ async function submitViaApi({ req, page, platformConfig = {} }) {
       body: built.next.toString()
     })
     const finalUrl = typeof nRes.url === 'function' ? nRes.url() : ''
+    const nStatus = typeof nRes.status === 'function' ? nRes.status() : 0
+    const nText = await nRes.text().catch(() => '')
+    // 成功判定（2026-12-02 第二次实测修正）：经 context.request 发出的
+    // Next 返回 JSON {"Result":"Ok","Information":"./AvailabilityCheck-
+    // ApplyComplete"}，响应 URL 停在 /Next 不跳转——先按 JSON 判；
+    // JSON 不命中再退回「最终 URL 落到完成页」的重定向形态判定。
+    // Information 的相对路径以 /user/ 为基准（与 SelectDays/SelectTime
+    // 两个 Next 的 MessageId/Information 约定一致，浏览器在详情页上
+    // locationRedirect 也是这个结果）——不能相对 POST 端点
+    // （…/AvailabilityCheckApplyDetail/Next）解析，那样会多套一层路径。
+    const parsed = parseResultResponse(nText)
+    if (parsed.ok && typeof parsed.information === 'string' && isCompleteUrl(parsed.information)) {
+      let completeUrl = resolveSitePath(parsed.information)
+      try {
+        if (finalUrl) completeUrl = new URL(completeUrl, finalUrl).href
+      } catch { /* 保持站点路径 */ }
+      return { ok: true, completeUrl }
+    }
     if (isCompleteUrl(finalUrl)) {
       return { ok: true, completeUrl: finalUrl }
     }
-    const nStatus = typeof nRes.status === 'function' ? nRes.status() : 0
-    const nText = await nRes.text().catch(() => '')
     const snippet = stripTags(nText).replace(/\s+/g, ' ').trim().slice(0, 150)
     return {
       ok: false,
@@ -371,11 +758,101 @@ async function submitViaApi({ req, page, platformConfig = {} }) {
   }
 }
 
+/**
+ * 时间页 → 详情页一跳的接口化（放号路径专用）：GET 时间页 → 收割选格 →
+ * POST SelectTime/Next → 按 Information GET 详情页，返回详情页 HTML
+ * 供 submitViaApi({ html }) 继续。全程只翻页、不落单（预订发生在
+ * 详情页 Next），失败带 stage 返回、绝不抛异常打断批量：
+ *   stage: fetch（时间页取不到/登录页）| harvest（收割不全）|
+ *          select（选格不完整）| next（Next 被拒）| detail（详情页
+ *          拿不到/结构不对）| exception
+ * @param {Function} req - createReq 产物（与浏览器同 context，会话已登录）
+ * @param {string} timeUrl - 时间页地址（绝对 URL 或 /user/... 路径）
+ * @param {Object} slot - 目标时段 { place, court, date, start, end, courts }
+ * @returns {Promise<{ok:true, html:string, detailUrl:string, meta:Object} |
+ *                    {ok:false, stage:string, message:string}>}
+ */
+async function postTimeNext({ req, timeUrl, slot }) {
+  try {
+    let timePath = String(timeUrl || '')
+    if (/^https?:\/\//i.test(timePath)) {
+      try {
+        const u = new URL(timePath)
+        timePath = u.pathname + u.search
+      } catch { /* 保持原值 */ }
+    }
+    if (!timePath) return { ok: false, stage: 'fetch', message: '时间页地址为空' }
+
+    const tRes = await req(timePath)
+    const tStatus = typeof tRes.status === 'function' ? tRes.status() : 0
+    const timeHtml = await tRes.text()
+    const tFinalUrl = typeof tRes.url === 'function' ? tRes.url() : ''
+    if (tStatus >= 400) {
+      return { ok: false, stage: 'fetch', message: `时间页 HTTP ${tStatus}` }
+    }
+    if (/UserLoginInputModel/.test(timeHtml) || /\/Login/i.test(tFinalUrl)) {
+      return { ok: false, stage: 'fetch', message: '时间页返回登录页（会话未登录或已失效）' }
+    }
+
+    const harvest = parseTimePageForm(timeHtml)
+    const built = buildTimeNextPayload(harvest, slot || {})
+    if (!built.ok) {
+      return { ok: false, stage: built.kind || 'harvest', message: built.reason }
+    }
+    console.log(`[edogawa] API 时间页跳：收割字段 ${built.meta.fieldCount} 个，选格 ${built.meta.selected} 个，发 SelectTime/Next`)
+
+    const nRes = await req(TIME_NEXT_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: built.payload.toString()
+    })
+    const nStatus = typeof nRes.status === 'function' ? nRes.status() : 0
+    const nText = await nRes.text().catch(() => '')
+    if (nStatus >= 400) {
+      const snippet = stripTags(nText).replace(/\s+/g, ' ').trim().slice(0, 150)
+      return { ok: false, stage: 'next', message: `SelectTime/Next HTTP ${nStatus}${snippet ? ': ' + snippet : ''}` }
+    }
+    const parsed = parseResultResponse(nText)
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        stage: 'next',
+        message: `SelectTime/Next 未通过（Result=${parsed.result || '?'}）${parsed.message ? ': ' + parsed.message : ''}`
+      }
+    }
+    const detailPath = resolveSitePath(typeof parsed.information === 'string' ? parsed.information : '')
+    if (!detailPath.includes('AvailabilityCheckApplyDetail')) {
+      return { ok: false, stage: 'next', message: `SelectTime/Next 返回的 Information 不是详情页路径: ${String(parsed.information).slice(0, 120)}` }
+    }
+
+    const dRes = await req(detailPath)
+    const dStatus = typeof dRes.status === 'function' ? dRes.status() : 0
+    const detailHtml = await dRes.text()
+    if (dStatus >= 400) {
+      return { ok: false, stage: 'detail', message: `详情页 HTTP ${dStatus}` }
+    }
+    if (!parseDetailForm(detailHtml).hasReservationFields) {
+      return { ok: false, stage: 'detail', message: 'GET 详情页未含 Reservation 字段（可能是登录页或站点变动）' }
+    }
+    return { ok: true, html: detailHtml, detailUrl: detailPath, meta: built.meta }
+  } catch (e) {
+    return { ok: false, stage: 'exception', message: e.message }
+  }
+}
+
 module.exports = {
   DETAIL_PATH,
+  TIME_NEXT_PATH,
   parseDetailForm,
   buildPayloads,
   parseValidateResponse,
+  parseResultResponse,
   isCompleteUrl,
-  submitViaApi
+  resolveSitePath,
+  harvestFormEntries,
+  parseTimePageForm,
+  selectModelCells,
+  buildTimeNextPayload,
+  submitViaApi,
+  postTimeNext
 }
