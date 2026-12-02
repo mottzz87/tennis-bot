@@ -550,7 +550,7 @@ async function quickSchedule(bot, chatId) {
   }
 }
 
-// 放号指定抢单（PR #34）：/pool 与面板「放号抢场」共用——生成并推送候选池
+// 放号指定抢单（PR #34）：/pool 与面板「🎯 次月抢场」共用——生成并推送候选池
 async function quickReleasePool(bot, chatId) {
   try {
     const res = await monitorApi('POST', '/api/release/pool', {})
@@ -562,7 +562,7 @@ async function quickReleasePool(bot, chatId) {
   }
 }
 
-// 放号指定抢单（PR #34）：/targets 与面板「指定名单」共用——查看当前指定名单
+// 放号指定抢单（PR #34）：/targets 与面板「📋 指定名单」共用——查看当前指定名单
 async function quickReleaseTargets(bot, chatId) {
   try {
     const res = await monitorApi('GET', '/api/release/targets')
@@ -608,8 +608,8 @@ function registerHandlers(bot) {
         { text: '📚 预约记录', callback_data: 'quick_booked' }
       ],
       [
-        { text: '放号抢场', callback_data: 'quick_release_pool' },
-        { text: '指定名单', callback_data: 'quick_release_targets' }
+        { text: '🎯 次月抢场', callback_data: 'quick_release_pool' },
+        { text: '📋 指定名单', callback_data: 'quick_release_targets' }
       ],
       [
         { text: '⏸️ 暂停监控', callback_data: 'quick_pause' },
@@ -627,7 +627,7 @@ function registerHandlers(bot) {
     keyboard: [
       [{ text: '📊 系统状态' }, { text: '📈 抢场统计' }],
       [{ text: '📅 预约日程' }, { text: '📚 预约记录' }],
-      [{ text: '放号抢场' }, { text: '指定名单' }],
+      [{ text: '🎯 次月抢场' }, { text: '📋 指定名单' }],
       [{ text: '⏸️ 暂停监控' }, { text: '▶️ 恢复监控' }],
       [{ text: '⏱️ 连续≥3h' }, { text: '⏱️ 连续≥4h' }]
     ],
@@ -657,14 +657,14 @@ function registerHandlers(bot) {
     '📈 抢场统计': quickStats,
     '📅 预约日程': quickSchedule,
     '📚 预约记录': quickBooked,
-    '放号抢场': quickReleasePool,
-    '指定名单': quickReleaseTargets,
+    '🎯 次月抢场': quickReleasePool,
+    '📋 指定名单': quickReleaseTargets,
     '⏸️ 暂停监控': quickPause,
     '▶️ 恢复监控': quickResume,
     '⏱️ 连续≥3h': (bot, chatId) => showMinPlacePicker(bot, chatId, 3),
     '⏱️ 连续≥4h': (bot, chatId) => showMinPlacePicker(bot, chatId, 4)
   }
-  bot.onText(/^(📊 系统状态|📈 抢场统计|📅 预约日程|📚 预约记录|放号抢场|指定名单|⏸️ 暂停监控|▶️ 恢复监控|⏱️ 连续≥3h|⏱️ 连续≥4h)$/, async (msg) => {
+  bot.onText(/^(📊 系统状态|📈 抢场统计|📅 预约日程|📚 预约记录|🎯 次月抢场|📋 指定名单|⏸️ 暂停监控|▶️ 恢复监控|⏱️ 连续≥3h|⏱️ 连续≥4h)$/, async (msg) => {
     if (!isAdmin(msg)) return
     await trayActions[msg.text]?.(bot, msg.chat.id)
   })
@@ -677,7 +677,7 @@ function registerHandlers(bot) {
   })
 
   // 放号指定抢单（PR #34）：/pool 生成并推送候选池（带 🎯 指定按钮）；/targets 查看当前指定名单
-  // 与控制面板「放号抢场」/「指定名单」共用同一函数（PR #35）
+  // 与控制面板「🎯 次月抢场」/「📋 指定名单」共用同一函数（PR #35）
   bot.onText(/\/pool/, async (msg) => {
     if (!isAdmin(msg)) return
     await quickReleasePool(bot, msg.chat.id)
