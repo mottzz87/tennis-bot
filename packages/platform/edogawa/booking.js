@@ -40,15 +40,13 @@ function getReleaseOpenMs(platformConfig, now = Date.now()) {
   return Date.UTC(p.y, p.mo - 1, p.d, parsed[0] - 9, parsed[1])
 }
 
-// 预热抢场循环的截止时间（JST，毫秒时间戳）：
-//   OPEN_AT 后 5 分钟 与 12:10 取较晚者。放号日 12:00 开抢时为 12:10；
-//   若 OPEN_AT 晚于 12:05，则为 OPEN_AT + 5 分钟。仅预热路径使用。
+// 预热抢场循环的截止时间（JST，毫秒时间戳）：OPEN_AT + 30 分钟
+// （12:00 开抢 → 12:30 截止；2026-12-02 用户拍板从 12:10 延长，给瞬时失败留重试余量）。
+// 三处时间必须对齐：本截止、monitor 周末限定扫描窗口的结束（12:30，utils
+// RELEASE_WEEKEND_SCAN_END_MIN）、booking-service 停靠会话销毁上限（截止 + 5 分钟，
+// 会话必须活得比循环久）。仅预热路径使用。
 function getGrabDeadlineMs(platformConfig, now = Date.now()) {
-  const openMs = getReleaseOpenMs(platformConfig, now)
-  const t = now instanceof Date ? now.getTime() : now
-  const p = jstParts(t)
-  const twelveTenMs = Date.UTC(p.y, p.mo - 1, p.d, 3, 10) // 12:10 JST = 03:10 UTC
-  return Math.max(openMs + 5 * 60 * 1000, twelveTenMs)
+  return getReleaseOpenMs(platformConfig, now) + 30 * 60 * 1000
 }
 
 // "12:00" / "12:30" → 1200 / 1230
@@ -1269,7 +1267,7 @@ async function dismissErrorModal(page, attempt) {
  * 只约一个，失败不连累其它目标）。每批：HTTP 链路取时间页 → 跳转 → 勾选 →
  * Next → 填表 → 提交。
  * 一批失败记日志并继续下一批，绝不让一批失败拦住整轮。整轮截止时间为
- * prepared.deadlineMs（OPEN_AT+5 分钟与 12:10 取较晚者）；到点后剩余批次
+ * prepared.deadlineMs（OPEN_AT+30 分钟，12:00 开抢 → 12:30）；到点后剩余批次
  * 记为“已到截止时间，未开抢”。本路径不做任何登录处理（已登录）；
  * submitApply 用 skipLoginCheck 且只认完成文案，避免登录页跳转被误判为成功。
  * 快路径（本函数只走预热抢场）：人效停顿置 0，步骤间只等条件成立

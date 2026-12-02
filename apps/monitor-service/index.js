@@ -45,7 +45,8 @@ const {
   isReleaseWindow, matchReleaseReminderMoment,
   parseTimeSafe, normalizeTimeRange, delayedGrabWaitMs, rainVerdictForWindow,
   parseTimeRangeMinutes, evaluateGrabGuard, filterCrossVenueOverlaps, isSuspiciousScanDrop, isPersistentPushEnabled,
-  isSlotBooked
+  isSlotBooked, isReleaseWeekendScanWindow, RELEASE_WEEKEND_SCAN_START_MIN,
+  mergeScanBaseline, countWeekendUids
 } = require('@tennis-bot/utils')
 const { fetchBearDayBlocks } = require('./tennisbear')
 const { notifyBookingConfigReload } = require('./booking-notify')
@@ -97,6 +98,7 @@ for (const name of config.getPlatformNames()) {
     pendingManualOptions: null, // 排队中的手动扫描参数（如 { releaseReminder: true }）
     lastCycleStartAt: null, // 上一轮扫描周期的启动时间（周期起点调度用）
     rawCells: [],         // 本平台最近一次扫描合并前的原始小时格（按需重合并用）
+    lastFullScanAt: 0,    // 最近一次「全量」扫描完成（合并落盘）的时刻（放号日 11:30 前刷基线判定用；周末限定扫描不算）
     lastSet: new Set(),   // 只含本平台的 uid（diff 基线）
     suspectDropStreak: 0  // 连续「结果暴跌」轮数：第 1 轮跳过不更新基线，第 2 轮起接受为真实变化
   }
@@ -566,6 +568,8 @@ async function checkPersistentPush() {
     entry.slot = current
     // 放号前只推一次：放号月 slot 在放号时刻前不重推（登记保留，放号后自动恢复）
     if (isPreReleaseSlot(current, config.getPlatform(entry.platform))) continue
+    // 放号日周末限定窗口（11:30–12:30）：持续推送也只推周末/祝日，平日登记保留、窗口后恢复
+    if (isReleaseWeekendOnlyScanWindow(entry.platform) && !isWeekendOrHoliday(current)) continue
     dueEntries.push({ ucode, entry, current })
   }
   // 已预订校验：到期要推的空位先查预订记录（bot 预订 + 手动同步的记录都在里面），
@@ -1109,6 +1113,13 @@ function inReleaseWindow(name) {
   return isReleaseWindow(getReleaseReminderConfig(name))
 }
 
+// 放号日周末限定扫描窗口（11:30–12:30，utils.isReleaseWeekendScanWindow）：
+// 期间常规扫描只查周末/祝日、基线只替换周末切片、持续推送只推周末/祝日。
+// 无 RELEASE_REMINDER 的平台恒 false（非放号日/其它平台零影响）。
+function isReleaseWeekendOnlyScanWindow(name, now = Date.now()) {
+  return isReleaseWeekendScanWindow(getReleaseReminderConfig(name), now)
+}
+
 // 放号时刻：先发一条提醒（说明现在只能看、到点才能提交），再立刻重扫一次只推周末/祝日
 async function triggerReleaseReminder(name, rr) {
   const b = getBotForPlatform(name)
@@ -1157,10 +1168,15 @@ function checkReleaseReminders() {
 // 失败即换下一目标，不空转；结果推送汇总。
 // 开关：平台顶层 RELEASE_AUTO_GRAB === false 时关闭（默认开启；/set edogawa:RELEASE_AUTO_GRAB false）。
 // 扫描时刻：RELEASE_REMINDER 内的 RELEASE_SCAN_AT，缺省 11:00。
+// 扫描节奏（2026-12-02 用户定）：11:00 定向扫描后保证一轮全量扫描完成（刷基线）；
+// 11:30–12:30 常规扫描只查周末/祝日（基线只替换周末切片）；12:30 恢复全量。
+// 开抢截止 = OPEN_AT+30 分（12:30，booking.js getGrabDeadlineMs），停靠会话销毁
+// 上限与批量调用超时都对齐到截止之后。
 // ========================
 const releaseScannedDay = new Map() // platform -> dayKey（当日已成功定向扫描）
+const releaseFullScanDay = new Map() // platform -> dayKey（当日「定向扫描后、11:30 前」全量扫描已确认完成）
 const releaseGrabbedDay = new Map() // platform -> dayKey（当日已开抢）
-const releaseTargets = new Map() // platform -> { dayKey, targets }
+const releaseTargets = new Map() // platform -> { dayKey, targets, at }（at = 锁定时刻，全量扫描刷基线判定用）
 const releasePrepared = new Map() // platform -> { dayKey, count }（当日预热完成数；count>0 才提前开抢）
 
 function getReleaseMonthPrefix(now = Date.now()) {
@@ -1282,7 +1298,7 @@ async function runReleaseTargetScan(name) {
     let targets = selectReleaseTargets(filtered, releaseMonth)
     targets = await applyReleaseBookedOverlapFilter(name, targets)
     // 注意：不碰 lastSet/currentSlotMap，不干扰定时扫描的 diff/推送状态
-    releaseTargets.set(name, { dayKey: jstDateKey(Date.now()), targets })
+    releaseTargets.set(name, { dayKey: jstDateKey(Date.now()), targets, at: Date.now() })
     releaseScannedDay.set(name, jstDateKey(Date.now()))
     const weCount = targets.filter(d => isWeekendOrHoliday(d)).length
     const dayCount = new Set(targets.map(d => parseSlotDayKey(d))).size
@@ -1467,6 +1483,7 @@ async function prepareReleaseTargets(name) {
 
 // 每 30s 轮询：放号日 11:00（RELEASE_SCAN_AT）定向扫描锁定目标，12:00（OPEN_AT）自动开抢。
 // 扫描未成功时在 12:00 前每轮都可补扫；开抢当天只执行一次。
+// 定向扫描成功后、11:30（周末限定扫描开始）前，还要确认一轮常规全量扫描完成（刷基线）。
 function checkReleaseFlow() {
   const now = Date.now()
   const dayKey = jstDateKey(now)
@@ -1495,6 +1512,20 @@ function checkReleaseFlow() {
       prepareReleaseTargets(name).catch(e => console.log(`[放号预热] ${name} 预热失败:`, e.message))
     } else if (curMin >= scanMin && releaseScannedDay.get(name) !== dayKey) {
       runReleaseTargetScan(name).catch(e => console.log(`[放号抢] ${name} 定向扫描失败:`, e.message))
+    } else if (releaseScannedDay.get(name) === dayKey && curMin >= scanMin && curMin < RELEASE_WEEKEND_SCAN_START_MIN && releaseFullScanDay.get(name) !== dayKey) {
+      // 定向扫描已锁定 → 11:30 切到周末限定扫描之前，保证一轮常规全量扫描完成（刷最新基线）。
+      // 优先窗口解除后调度器本就会恢复全量扫描，这里是兜底确认：定向扫描之后已有全量
+      // 扫描完成 → 标记不再触发；还没有且扫描器空闲 → 立即补一轮（不挤占 11:45 预热：
+      // 本分支只在 11:30 前触发，全量一轮约 3 分钟，11:30 前触发的都在预热前完成）。
+      // 补跑失败（scanPlatform 内部记日志、基线不动）时 lastFullScanAt 不更新，下轮重试。
+      const st = runtime[name]
+      const lockedAt = releaseTargets.get(name)?.at || 0
+      if (st && st.lastFullScanAt > lockedAt) {
+        releaseFullScanDay.set(name, dayKey)
+      } else if (st && !st.scanning && !st.releaseScanning && !st.autoBooking && !st.paused && platformConfig.enabled !== false) {
+        console.log(`[放号抢] ${name} 定向扫描后补一轮全量扫描（11:30 前刷基线）`)
+        scanPlatform(name).catch(e => console.log(`[放号抢] ${name} 全量扫描补跑失败:`, e.message))
+      }
     }
   }
 }
@@ -1664,14 +1695,15 @@ async function callBookingPrepare(platformName, slot) {
 }
 
 // 调用 booking-service 批量抢场（放号窗口：单会话顺序抢）：一次发去全部锁定目标，
-// booking-service 内逐批抢。整轮最长约 11 分钟（11:59 起，12:10 截止），超时 15 分钟。
+// booking-service 内逐批抢。整轮最长约 31 分钟（11:59 起，12:30 截止），超时 40 分钟
+//（与 booking-service 的 server.requestTimeout 对齐，避免一边先超时、另一边还在抢）。
 async function callBookingServiceBatch(slots, platformName) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({ platform: platformName, slots })
     const req = http.request(`${BOOKING_HOST}/api/book`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      timeout: 15 * 60 * 1000
+      timeout: 40 * 60 * 1000
     }, res => {
       let data = ''
       res.on('data', chunk => { data += chunk })
@@ -1679,7 +1711,7 @@ async function callBookingServiceBatch(slots, platformName) {
         try { resolve(JSON.parse(data)) } catch { resolve({ success: false, message: data }) }
       })
     })
-    req.on('timeout', () => { req.destroy(new Error('批量抢场超时（15 分钟）')) })
+    req.on('timeout', () => { req.destroy(new Error('批量抢场超时（40 分钟）')) })
     req.on('error', reject)
     req.write(body)
     req.end()
@@ -1900,8 +1932,18 @@ async function scanPlatform(name, options = {}) {
   st.scanning = true
   const scanStart = Date.now()
   try {
-    const slots = await adapter.fetchSlots(platformConfig)
-    st.rawCells = Array.isArray(adapter.rawCells) ? adapter.rawCells : []
+    // 放号日周末限定窗口（11:30–12:30）：常规扫描只查周末/祝日——适配器层跳过
+    // 平日 some 格的 Next 批次，本轮 filtered 天然只有周末/祝日；下方合并/基线
+    // 只替换周末切片，平日状态原样保留（PR #11 红线）。非放号日/窗口外恒 false，
+    // 走与改造前完全一致的全量路径。
+    const weekendScan = isReleaseWeekendOnlyScanWindow(name)
+    const slots = await adapter.fetchSlots(platformConfig, weekendScan ? { weekendOnly: true } : {})
+    st.rawCells = weekendScan
+      ? [...st.rawCells.filter(c => !isWeekendOrHoliday(c)), ...(Array.isArray(adapter.rawCells) ? adapter.rawCells : [])]
+      : (Array.isArray(adapter.rawCells) ? adapter.rawCells : [])
+    if (weekendScan) {
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 周末/祝日限定扫描（放号日 11:30–12:30 窗口）`)
+    }
 
     const enriched = enrichSlots(slots, name, platformConfig)
     const filtered = core.filterSlotsByConfig(enriched, platformConfig)
@@ -1910,30 +1952,42 @@ async function scanPlatform(name, options = {}) {
     // （2026-11-25 江户川 504 一轮打成 0 个，基线被清空后下一轮 +228 全量误推）。
     // 第 1 轮可疑 → 跳过本轮：不更新 lastSet/currentSlotMap、不推送，下一轮恢复后自然无变化；
     // 连续第 2 轮仍暴跌 → 接受为真实变化（如大批空位真的同时消失），避免永久卡住基线。
-    if (!st.firstRun && isSuspiciousScanDrop(st.lastSet.size, filtered.length)) {
+    // 周末限定扫描时按切片口径比较：基线只取周末/祝日 uid 数（平日本轮没扫，不参与）。
+    const prevBaselineCount = weekendScan ? countWeekendUids(st.lastSet) : st.lastSet.size
+    if (!st.firstRun && isSuspiciousScanDrop(prevBaselineCount, filtered.length)) {
       st.suspectDropStreak = (st.suspectDropStreak || 0) + 1
       if (st.suspectDropStreak < 2) {
-        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 可疑扫描：空位 ${st.lastSet.size} → ${filtered.length}（暴跌过半），跳过本轮不更新基线 · ${formatDuration(Date.now() - scanStart)}`)
+        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 可疑扫描：空位 ${prevBaselineCount} → ${filtered.length}（暴跌过半），跳过本轮不更新基线 · ${formatDuration(Date.now() - scanStart)}`)
         return
       }
-      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 连续 ${st.suspectDropStreak} 轮空位暴跌（基线 ${st.lastSet.size} → ${filtered.length}），接受为真实变化`)
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 连续 ${st.suspectDropStreak} 轮空位暴跌（基线 ${prevBaselineCount} → ${filtered.length}），接受为真实变化`)
     }
     st.suspectDropStreak = 0
 
-    // 放号窗口内推送只保留周末/祝日（diff 仍用全量 filtered，避免窗口前后重复推/误报减少）
-    const weekendOnly = inReleaseWindow(name)
+    // 放号窗口内推送只保留周末/祝日（diff 仍用全量 filtered，避免窗口前后重复推/误报减少）；
+    // 周末限定扫描时结果本身已只有周末/祝日，推送口径一致（两窗口叠加不冲突）。
+    const weekendOnly = inReleaseWindow(name) || weekendScan
 
-    // 合并全局状态：先删本平台旧切片再并入（同步块，await 之间原子）
+    // 合并全局状态：先删本平台旧切片再并入（同步块，await 之间原子）。
+    // 周末限定扫描只删本平台的周末/祝日条目，平日条目保留——窗口内平日预约
+    // 按钮照常可查（/api/slot 走 currentSlotMap），12:30 后全量扫描干净接管。
     const newMap = new Map(currentSlotMap)
     for (const key of [...newMap.keys()]) {
-      if (newMap.get(key).platform === name) newMap.delete(key)
+      const entry = newMap.get(key)
+      if (entry.platform !== name) continue
+      if (weekendScan && !isWeekendOrHoliday(entry)) continue
+      newMap.delete(key)
     }
     for (const d of filtered) newMap.set(d.ucode, d)
     currentSlotMap = newMap
-    currentData = currentData.filter(s => s.platform !== name).concat(filtered)
+    currentData = weekendScan
+      ? currentData.filter(s => !(s.platform === name && isWeekendOrHoliday(s))).concat(filtered)
+      : currentData.filter(s => s.platform !== name).concat(filtered)
     currentVersion = Date.now()
+    if (!weekendScan) st.lastFullScanAt = Date.now()
 
-    const currentUids = new Set(filtered.map(d => d.uid))
+    // 基线推进：全量 = 本轮全部 uid；周末限定 = 平日 uid 保留 + 本轮周末 uid（切片合并）
+    const { nextUids, removedUids } = mergeScanBaseline(st.lastSet, filtered, { weekendOnly: weekendScan })
 
     // 本平台首次运行：PUSH_ON_INIT 独立处理
     if (st.firstRun) {
@@ -1946,13 +2000,12 @@ async function scanPlatform(name, options = {}) {
           await sendNoSlotsMessageFor(name)
         }
       }
-      st.lastSet = currentUids
+      st.lastSet = nextUids
       saveLastSets()
       return
     }
 
     const added = filtered.filter(d => !st.lastSet.has(d.uid))
-    const removedUids = [...st.lastSet].filter(k => !currentUids.has(k))
     const removed = removedUids.map(k => {
       const [place, court, date, time] = k.split('_')
       return { platform: name, place, court, date, time, uid: k }
@@ -1977,7 +2030,7 @@ async function scanPlatform(name, options = {}) {
 
     console.log(`[MONITOR][${name.toUpperCase()}][${trace}] ${filtered.length} 空位 DIFF +${added.length} -${removed.length} · ${formatDuration(Date.now() - scanStart)}`)
 
-    st.lastSet = currentUids
+    st.lastSet = nextUids
     saveLastSets()
 
     if (added.length > 0) {
