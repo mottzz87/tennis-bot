@@ -17,6 +17,7 @@
  *   GET  /api/stats
  *   GET  /api/log?n=50
  *   GET  /api/slot/:ucode
+ *   POST /api/slot/register  { slots }（登记余段等临时 slot 进 ephemeralSlots，供 /api/slot 反查）
  *   GET  /api/schedule-status
  *   POST /api/persistent/toggle  { id }（id 为完整 ucode 或 slotToken，开关持续推送：周末/祝日 + 平日 19 点）
  *   POST /api/push/toggle-batch  { id }（翻转一批空位的持续推送开关，推送消息上一键按钮用）
@@ -396,6 +397,30 @@ function registerEphemeralSlots(slots) {
   for (const [k, v] of ephemeralSlots) {
     if (now - v.ts > EPHEMERAL_SLOT_TTL) ephemeralSlots.delete(k)
   }
+}
+
+// 余段登记（日常预订覆盖校验失败后，booking 随失败结果带回的剩余可订时段）：
+// 余段不在扫描基线（currentSlotMap）里，必须登记进 ephemeralSlots，按钮点击
+// 时 /api/slot 才能反查到它（与 rematchPlaceSlots 的临时重合并 slot 同一通道，
+// 不进 currentData/lastSet，不影响扫描 diff）。telegram-bot 经
+// POST /api/slot/register 调用本函数；monitor 自己发起的预订直接调用。
+// 返回实际登记数（无 ucode 的条目跳过）。
+function registerRemainderSlots(slots) {
+  const valid = (Array.isArray(slots) ? slots : []).filter(d => d && d.ucode)
+  if (valid.length > 0) registerEphemeralSlots(valid)
+  return valid.length
+}
+
+// 把余段带预约按钮推给用户（用户 2026-12-02 要求：只推不自动订，用户点了
+// 才走既有 doBook 路径）。按钮/铃铛行为与普通空位推送完全一致
+// （sendBookButtons：book 按钮 + 覆盖内空位的持续推送铃铛），不 special-case。
+async function pushRemainderSlots(bot, chatId, remainders) {
+  if (!bot || !chatId) return false
+  const valid = (Array.isArray(remainders) ? remainders : []).filter(d => d && d.ucode)
+  if (registerRemainderSlots(valid) === 0) return false
+  await sendBookButtons(bot, chatId, valid,
+    '↩️ *还有剩余时段可订*\n━━━━━━━━━━━━━━\n原时段有一部分已被订走、未提交。下面是剩下的可订时段，点按钮即可预约：')
+  return true
 }
 
 // ========================
@@ -912,6 +937,11 @@ async function checkDelayedAutoBook() {
           }
           setTimeout(() => scanPlatform(platform, { forcePush: true }), 1000)
           break // 本轮先停；同日其余登记下一轮由行程守卫判定（续场放行、不相连拦截）
+        }
+        // 覆盖校验失败带回的余段：登记并带预约按钮推给用户点选（只推不自动订）
+        if (Array.isArray(result.remainders) && result.remainders.length > 0) {
+          await pushRemainderSlots(bot, chat, result.remainders)
+            .catch(e => console.log('[延迟自动抢] 余段推送失败:', e.message))
         }
         failures.push({ slot, message: result.message || '未知错误' })
       }
@@ -1782,6 +1812,7 @@ async function autoBookPlatform(name, added, platformConfig, trace) {
   st.autoBooking = true
   try {
     const bookedFees = new Map()
+    const remainderResults = []
     for (const target of targets) {
       const result = await callBookingService(target, name)
       if (result.success) {
@@ -1791,6 +1822,8 @@ async function autoBookPlatform(name, added, platformConfig, trace) {
         autoBookedUIDs.add(target.uid)
         saveAutoBooked()
         cleanupAfterBooked(target)
+      } else if (Array.isArray(result.remainders) && result.remainders.length > 0) {
+        remainderResults.push(result.remainders)
       }
     }
 
@@ -1809,6 +1842,14 @@ async function autoBookPlatform(name, added, platformConfig, trace) {
         )).join('\n\n'),
         { parse_mode: 'Markdown' }
       )
+    }
+
+    // 覆盖校验失败带回的余段：登记并带预约按钮推给用户点选（只推不自动订）
+    if (abBot && abChat) {
+      for (const rems of remainderResults) {
+        await pushRemainderSlots(abBot, abChat, rems)
+          .catch(e => console.log('[AUTO_BOOK] 余段推送失败:', e.message))
+      }
     }
 
     // 预约成功后只强制重扫本平台
@@ -2252,6 +2293,14 @@ const server = http.createServer(async (req, res) => {
         })
       }
       return json(res, { success: true, platform: snap.platform, place: snap.place, slots: sortWeekendOrHolidayFirst(snap.slots) })
+    }
+
+    // POST /api/slot/register body: { slots }（登记余段等临时 slot 进 ephemeralSlots，供 /api/slot 反查；telegram-bot 推余段按钮前调用）
+    if (req.method === 'POST' && pathname === '/api/slot/register') {
+      const body = await parseBody(req).catch(() => null)
+      const registered = registerRemainderSlots(body?.slots)
+      if (registered === 0) return json(res, { success: false, message: '无可登记的 slot（缺 ucode）' }, 400)
+      return json(res, { success: true, registered })
     }
 
     // GET /api/slot/:id（id 为完整 ucode 或 slotToken，按钮只传 token 以规避 callback_data 64 字节限制）

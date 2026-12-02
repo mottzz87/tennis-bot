@@ -34,6 +34,17 @@ function hoursLabel(hours) {
   return `${Number.isInteger(h) ? h : +h.toFixed(1)}h`
 }
 
+// 余段预约按钮（日常预订覆盖校验失败后，booking 随失败结果带回的剩余可订
+// 时段）：与 monitor 推送的普通预约按钮完全同构（book_<slotToken(ucode)>），
+// 点击走既有 book_ 回调 → GET /api/slot 反查（余段须先经 /api/slot/register
+// 登记进 monitor 的 ephemeralSlots）→ doBook。只推不自动订。
+function buildRemainderButtons(slots, pc) {
+  return (slots || []).filter(d => d && d.ucode).map(d => [{
+    text: formatSlotText(d, pc),
+    callback_data: `book_${slotToken(d.ucode)}`
+  }])
+}
+
 // 执行预约（book_ 与 confirm_book_ 共用）：取最新 slot → POST /api/book → 结果通知 → 触发重扫
 // 传入 progressMsgId 时，把这条"预约中"消息编辑成结果（没有则直接发新消息）
 async function doBook(bot, chatId, ucode, progressMsgId) {
@@ -70,6 +81,21 @@ async function doBook(bot, chatId, ucode, progressMsgId) {
         `❌ *预约失败*\n━━━━━━━━━━━━━━\n${formatSlotText(raw, pc, { style: 'detail' })}\n\n🧨 ${escapeMarkdown(bookRes.data?.message || '未知错误')}`,
         { parse_mode: 'Markdown' }
       )
+      // 覆盖校验失败带回的余段：先登记到 monitor（按钮点击时 /api/slot 才
+      // 反查得到），再单独发一条带预约按钮的消息让用户点选（只推不自动订）
+      const remainders = Array.isArray(bookRes.data?.remainders)
+        ? bookRes.data.remainders.filter(d => d && d.ucode)
+        : []
+      if (remainders.length > 0) {
+        try {
+          await monitorApi('POST', '/api/slot/register', { slots: remainders })
+          await bot.sendMessage(chatId,
+            '↩️ *还有剩余时段可订*\n━━━━━━━━━━━━━━\n原时段有一部分已被订走、未提交。下面是剩下的可订时段，点按钮即可预约：',
+            { parse_mode: 'Markdown', reply_markup: { inline_keyboard: buildRemainderButtons(remainders, pc) } })
+        } catch (e) {
+          console.warn('[doBook] 余段推送失败:', e.message)
+        }
+      }
     }
   } catch (e) {
     await sendResult(
