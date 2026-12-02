@@ -15,6 +15,7 @@
  *   GET  /api/booked/schedule  -> 未开始预约（按时间排序）
  *   POST /api/booked/disable-reminder  { uid }
  *   POST /api/booked/sync     -> 手动触发官网预约同步对账（江户川，只读）
+ *   POST /api/config/reload   -> 从 Monitor 热重拉配置并生效（失败保留现有配置，如实返回结果）
  *   DELETE /api/booked/:uid
  *   GET  /status               -> { busy, activeCount, currentTasks, parkedCount, parkedSession, batchRunning }
  */
@@ -25,6 +26,7 @@ const FileStorage = require('@tennis-bot/storage/file/FileStorage')
 const { parseSlotDayKey, parseSlotStartDateTimeSafe, slotToken, isReleaseWindow, jstParts, jstDateKey, normalizeReleaseReminder } = require('@tennis-bot/utils')
 const ConfigManager = require('@tennis-bot/config')
 const { reconcileBookedSlots } = require('./sync')
+const { createConfigReloader } = require('./config-reload')
 const fs = require('fs')
 const path = require('path')
 
@@ -40,22 +42,35 @@ function matchBooked(s, id) {
   return s.uid === id || s.ucode === id || slotToken(s.ucode || s.uid) === id
 }
 
-// 配置加载：跨服模式从 Monitor API 获取，本地模式从文件加载
+const configReloader = createConfigReloader({ monitorHost: MONITOR_HOST, config, fetchConfig: fetchConfigFromMonitor })
+
+// 配置加载（启动）：跨服模式从 Monitor API 获取，失败回退本地文件；本地模式从文件加载
 async function loadConfig() {
-  if (MONITOR_HOST) {
-    console.log(`[booking-service] 跨服模式，从 Monitor 拉取配置: ${MONITOR_HOST}`)
-    try {
-      const data = await fetchConfigFromMonitor()
-      config.loadFromData(data)
-      console.log(`[booking-service] 配置加载完成，平台: ${Object.keys(config.getAllPlatforms()).join(', ')}`)
-    } catch (e) {
-      console.error(`[booking-service] 从 Monitor 拉取配置失败，回退本地文件:`, e.message)
-      config.load()
-    }
-  } else {
+  if (!MONITOR_HOST) {
     console.log('[booking-service] 本地模式，从文件加载配置')
     config.load()
+    return
   }
+  console.log(`[booking-service] 跨服模式，从 Monitor 拉取配置: ${MONITOR_HOST}`)
+  const r = await configReloader.reload()
+  if (r.success) {
+    console.log(`[booking-service] 配置加载完成，平台: ${r.platforms.join(', ')}`)
+  } else {
+    console.error(`[booking-service] 从 Monitor 拉取配置失败，回退本地文件:`, r.message)
+    config.load()
+  }
+}
+
+// 配置热重拉（POST /api/config/reload）：与启动加载的区别是失败时保留现有配置、
+// 不回退本地文件，并把结果如实返回给调用方（monitor /set 后会顺手调一次）。
+async function reloadConfig() {
+  const r = await configReloader.reload()
+  if (r.success) {
+    console.log(`[booking-service] 配置重拉成功（source=${r.source}，平台: ${(r.platforms || []).join(', ')}）`)
+  } else {
+    console.error(`[booking-service] 配置重拉失败，保留现有配置: ${r.message}`)
+  }
+  return r
 }
 
 function fetchConfigFromMonitor() {
@@ -65,12 +80,15 @@ function fetchConfigFromMonitor() {
       let data = ''
       res.on('data', chunk => { data += chunk })
       res.on('end', () => {
+        if (res.statusCode !== 200) return reject(new Error(`Monitor 返回 HTTP ${res.statusCode}`))
         try {
           const parsed = JSON.parse(data)
           resolve(parsed.config)
         } catch { reject(new Error('解析失败')) }
       })
     })
+    // 原实现无超时：Monitor 半死（连得上不回话）会把启动/重拉一直挂住，加 10 秒上限
+    req.setTimeout(10000, () => { req.destroy(new Error('从 Monitor 拉取配置超时（10s）')) })
     req.on('error', reject)
   })
 }
@@ -517,6 +535,12 @@ const server = http.createServer(async (req, res) => {
     // POST /api/booked/sync（手动触发官网预约同步对账）
     if (req.method === 'POST' && pathname === '/api/booked/sync') {
       const result = await runBookingSync('manual')
+      return json(res, result, result.success ? 200 : 500)
+    }
+
+    // POST /api/config/reload（配置热同步：从 Monitor 重拉配置并生效；失败保留现有配置并如实返回）
+    if (req.method === 'POST' && pathname === '/api/config/reload') {
+      const result = await reloadConfig()
       return json(res, result, result.success ? 200 : 500)
     }
 

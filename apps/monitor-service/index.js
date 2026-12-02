@@ -47,6 +47,7 @@ const {
   isSlotBooked
 } = require('@tennis-bot/utils')
 const { fetchBearDayBlocks } = require('./tennisbear')
+const { notifyBookingConfigReload } = require('./booking-notify')
 
 const DATA_DIR = process.env.MONITOR_DATA_DIR || path.resolve(__dirname, '../../data')
 const PORT = process.env.MONITOR_PORT || 3000
@@ -2072,6 +2073,11 @@ const server = http.createServer(async (req, res) => {
         config.set(key, value)
       }
       config.save()
+      // booking-service 只在启动时拉一次配置：通知它热重拉（尽力而为，失败只记日志，不影响本次 set）
+      notifyBookingConfigReload(BOOKING_HOST).then(r => {
+        if (r.success) console.log('[config] booking-service 已重拉配置')
+        else console.warn(`[config] 通知 booking-service 重拉配置失败: ${r.message}`)
+      })
       return json(res, { success: true })
     }
 
