@@ -10,7 +10,8 @@
  * 放号路径（prepareSession / bookBatchesWithPreparedSession）见文件后半。
  */
 const { chromium } = require('playwright')
-const { humanType, humanPause, humanPauseAfterInput, setHumanPauseRange, captureFailureEvidence, jstParts, parseHHMM } = require('@tennis-bot/utils')
+const { humanType, humanPause, humanPauseAfterInput, setHumanPauseRange, captureFailureEvidence, jstParts, parseHHMM, formatDateDisplayFromIso } = require('@tennis-bot/utils')
+const core = require('@tennis-bot/core')
 const {
   USER_AGENT,
   navigateToMonth,
@@ -706,6 +707,73 @@ function selectionCoverage(slotData, selectedCells) {
   return { covered, total, complete: covered === total }
 }
 
+// HHMM 数值（800）→ "08:00"（与 core.fmtMin 的零填充格式一致）
+function hhmmToTimeStr(v) {
+  const h = Math.floor(v / 100)
+  const m = v % 100
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
+
+/**
+ * 覆盖不完整时的剩余可订时段（纯函数，可单测）：把 selectedCells 的区间
+ * 并集（与 selectionCoverage 同一合并方式）裁剪到请求窗口内，再按相同的
+ * 逐小时覆盖口径切成最大连续段，每段合成一个可直接预约的 slot：形状与
+ * core.buildRangeSlot 合成 slot 的方式一致（{...原 slot, start/end/time/
+ * duration/courts 按段重算，uid 用 monitor enrichSlots 同式、ucode 用
+ * core.buildUcode}），保证余段与扫描 slot 共用同一套标识规则——调用方把
+ * 它登记进 monitor 的 ephemeralSlots 后，按钮点击走既有 /api/slot 反查即可
+ * 预约。余段只供推送让用户点选，绝不自动下单。
+ * 返回 [] 的情形：窗口不可解析、无选中格、选中格跨多个面（跨面拼接的
+ * 部分覆盖无法表达为同面余段，维持纯失败文案）。
+ */
+function buildRemainderSlots(slotData, selectedCells, platformConfig) {
+  const startH = toHHMM(slotData && slotData.start)
+  const endH = toHHMM(slotData && slotData.end)
+  if (!Number.isFinite(startH) || !Number.isFinite(endH) || endH <= startH) return []
+  if (!Array.isArray(selectedCells) || selectedCells.length === 0) return []
+  const letters = new Set(selectedCells.map(c => c && c.letter).filter(Boolean))
+  if (letters.size > 1) return []
+  const ivs = selectedCells
+    .map(c => [Number(c && c.from), Number(c && c.to)])
+    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a)
+    .map(([a, b]) => [Math.max(a, startH), Math.min(b, endH)])
+    .filter(([a, b]) => b > a)
+    .sort((x, y) => x[0] - y[0])
+  const merged = []
+  for (const [a, b] of ivs) {
+    const last = merged[merged.length - 1]
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b)
+    else merged.push([a, b])
+  }
+  // 逐小时切最大连续段（覆盖口径与 selectionCoverage 完全一致）
+  const runs = []
+  for (let h = startH; h < endH; h += 100) {
+    if (!merged.some(([a, b]) => a <= h && b >= h + 100)) continue
+    const last = runs[runs.length - 1]
+    if (last && last[1] === h) last[1] = h + 100
+    else runs.push([h, h + 100])
+  }
+  const letter = courtLetter(slotData.court)
+  return runs.map(([a, b]) => {
+    const start = hhmmToTimeStr(a)
+    const end = hhmmToTimeStr(b)
+    const time = `${start}-${end}`
+    const hours = (b - a) / 100
+    const dateDisplay = formatDateDisplayFromIso(slotData.date) || slotData.dateDisplay || ''
+    return {
+      ...slotData,
+      start,
+      end,
+      time,
+      duration: hours * 60,
+      courts: letter ? `${hours}${letter}` : slotData.courts,
+      dateDisplay,
+      uid: `${slotData.place}_${slotData.court}_${slotData.date}_${time}`,
+      ucode: core.buildUcode({ ...slotData, time, dateDisplay }, platformConfig)
+    }
+  })
+}
+
 /**
  * 日常预订 API 路径（2026-12-02，用户拍板日常预订也切 API）：游客导航 →
  * 同一 cookie jar 上 HTTP 登录 → postTimeNext → 选格覆盖校验 →
@@ -766,10 +834,17 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   //     请求：只比对 hop.meta.selectedCells 与请求窗口两个现成数据。
   const coverage = selectionCoverage(slotData, hop.meta && hop.meta.selectedCells)
   if (coverage && !coverage.complete) {
-    console.log(`[edogawa] 日常预订选格覆盖不完整，不提交（${slotData.place} ${slotData.date} ${slotData.time}，可订 ${coverage.covered}/${coverage.total} 格）`)
+    // 余段（用户 2026-12-02 要求）：还能订的连续段随失败结果带回，调用方
+    // 登记后带预约按钮推给用户点选（只推不自动订）；0 格/跨面时为空，不挂。
+    const remainders = buildRemainderSlots(slotData, hop.meta && hop.meta.selectedCells, platformConfig)
+    console.log(`[edogawa] 日常预订选格覆盖不完整，不提交（${slotData.place} ${slotData.date} ${slotData.time}，可订 ${coverage.covered}/${coverage.total} 格，余段 ${remainders.length} 段）`)
     return {
       outcome: 'final',
-      result: { success: false, message: `窗口内部分时段已被占用（可订 ${coverage.covered}/${coverage.total} 格），未提交` }
+      result: {
+        success: false,
+        message: `窗口内部分时段已被占用（可订 ${coverage.covered}/${coverage.total} 格），未提交`,
+        ...(remainders.length > 0 ? { remainders } : {})
+      }
     }
   }
 
@@ -1560,6 +1635,7 @@ module.exports = {
   bookSlotViaBrowser,
   resolveDailyTimeUrl,
   selectionCoverage,
+  buildRemainderSlots,
   prepareSession,
   prepareHttpSession,
   bookBatchesWithPreparedSession,
