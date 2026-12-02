@@ -1,8 +1,8 @@
 /**
  * Edogawa 江戸川区 平台适配器（纯 HTTP 扫描 + Playwright 预约）
  *
- * 扫描（单 session 内 6 请求导航 + 批处理 Next）：
- *  Home → SearchByFacilityCategory → SelectFacility(勾选目标设施) → Next
+ * 扫描（场馆 ≥3 时拆 2 个独立 session 并行，各 session 内 6 请求导航 + 批处理 Next）：
+ *  Home → SearchByFacilityCategory → SelectFacility(勾选本组设施) → Next
  *    → SelectDays → SearchCondition(1ヶ月视图) → Next(勾选 some cell) → 时间页
  *
  * 预约（复用 flow 导航 → Playwright 驱动页面）见 ./booking.js。
@@ -80,9 +80,8 @@ class EdogawaAdapter {
       ? platformConfig.GOLDEN_TIME_FILTER
       : []
 
-    const http = this._createHttp()
     try {
-      return await this._scan(http, targets, platformConfig, options)
+      return await this._scan(targets, platformConfig, options)
     } catch (e) {
       // 不再吞错返回 []：空数组会被 monitor 当成「扫描成功但无空位」，清空 diff 基线，
       // 下一轮恢复时全量误推。抛给调用方（scanPlatform / 定向扫描 / 手动扫描都有
@@ -113,10 +112,54 @@ class EdogawaAdapter {
 
   // ---------- 流程步骤 ----------
 
-  async _scan(req, targets, platformConfig, options = {}) {
+  // 编排层：场馆 ≥3 时按配置顺序交替拆 2 组、并发跑两个独立 session，最后合并。
+  // 失败语义（PR #11 红线）：任一分片抛错 → 整轮抛错，绝不返回部分结果——残缺结果
+  // 会被 monitor 当成真实空位集更新 diff 基线。用 allSettled 等两边都落定再抛，
+  // 避免先失败一侧返回后另一侧的迟到 rejection 变成未处理异常。
+  async _scan(targets, platformConfig, options = {}) {
+    const groups = splitTargetGroups(targets)
+    const calcStart = Date.now()
+    const settled = await Promise.allSettled(groups.map((g, i) =>
+      this._scanSession(g, platformConfig, options,
+        groups.length > 1 ? `[scan:${i + 1}/${groups.length}]` : '')))
+    const failed = settled.find(r => r.status === 'rejected')
+    if (failed) throw failed.reason
+    const parts = settled.map(r => r.value)
+    // 定向扫描无匹配期：各分片 periodCount 均为 0，与单 session 时一样直接返回 []
+    if (parts.every(p => p.periodCount === 0)) return []
+    const slots = parts.flatMap(p => p.slots)
+    const someTotal = parts.reduce((a, p) => a + p.someTotal, 0)
+    const facilityCount = parts.reduce((a, p) => a + p.selectedCount, 0)
+    const periodCount = parts.length ? parts[0].periodCount : 0
+    console.log(`[edogawa] ${facilityCount} 设施 ${this._scanDays}天窗口(${periodCount}期), some cells: ${someTotal}`)
+    if (someTotal === 0) {
+      console.log(`[edogawa] ${facilityCount} 设施 ${this._scanDays}天窗口内无 some 空位`)
+      return []
+    }
+    // 打场地组标签（硬地/人工芝等），拼接时同组才拼，避免混合类型拼成一段
+    for (const s of slots) {
+      s.group = core.resolveCourtGroup(s.court, s.place, platformConfig)
+    }
+    // 合并前的原始小时格：monitor 用它在「查看空位」里按其它阈值临时重合并，
+    // 这样按 3h/4h 查看无需改配置、也无需重新抓取。双 session 时为两分片之和。
+    this.rawCells = slots
+    const merged = core.mergeContiguousSlots(slots, this._minMinutes, this._goldenFilter)
+    if (merged.length !== slots.length) {
+      const goldenNote = this._goldenFilter.length ? `, 黄金时段 ${this._goldenFilter.join('/')}` : ''
+      console.log(`[edogawa] 合并连续时段: ${slots.length} → ${merged.length} (阈值 ${this._minMinutes / 60}h${goldenNote})`)
+    }
+    console.log(`[edogawa] 计算耗时: ${formatElapsed(Date.now() - calcStart)}`)
+    return merged
+  }
+
+  // 单 session 扫描：独立 cookie 罐，自行导航并只查本组场馆。
+  // 同一 session 内各期与 Next 批次仍严格串行（Next 模型必须匹配本 session 当前
+  // SearchCondition 状态，并发会互相踩）；并行只发生在 session 之间（上限 2）。
+  async _scanSession(targets, platformConfig, options = {}, tag = '') {
+    const req = this._createHttp()
     // 1-5. 导航到 SelectDays 页（窗口超 1ヶ月 自动拆多期，但不在导航阶段提前查询）
     const nav = await navigateToMonth(req, targets, this._scanDays, this._startOffset)
-    if (!nav) throw new Error('导航失败（navigateToMonth 返回空），本轮扫描作废')
+    if (!nav) throw new Error(`导航失败（navigateToMonth 返回空），本轮扫描作废${tag ? ` ${tag}` : ''}`)
     const { selected, formFields, token3, periods } = nav
 
     // 定向扫描（放号日）：只查放号月那一期，跳过其它期，省掉当月期的 Next+时间页请求。
@@ -126,13 +169,11 @@ class EdogawaAdapter {
       periodsToScan = periods.filter(p =>
         String(p.startDate || '').slice(0, 7) === options.releaseMonth ||
         String(p.endDate || '').slice(0, 7) === options.releaseMonth)
-      console.log(`[edogawa] 定向扫描：仅查 ${options.releaseMonth} 期（${periodsToScan.length}/${periods.length} 期）`)
-      if (periodsToScan.length === 0) return []
+      console.log(`[edogawa]${tag} 定向扫描：仅查 ${options.releaseMonth} 期（${periodsToScan.length}/${periods.length} 期）`)
     }
 
     // 6-8. 每期：SearchCondition → 勾选 some cell（每批 ≤10，服务端 E-203-000018 限制）→ Next → 时间页 → vacant slots。
     // 站点要求 Next 的模型必须匹配当前 session 的 SearchCondition，因此必须"查一期、接着处理该期 Next"，再进入下一期。
-    const calcStart = Date.now()
     const slots = []
     const BATCH = 10
     let someTotal = 0
@@ -151,17 +192,17 @@ class EdogawaAdapter {
             body: fd4.toString()
           })
         } catch (e) {
-          console.log(`[edogawa] Next 请求失败 (${p.startDate}, ${i}): ${e.message}`)
+          console.log(`[edogawa]${tag} Next 请求失败 (${p.startDate}, ${i}): ${e.message}`)
           continue
         }
         const nextBody = await res.text()
         if (!nextBody.includes('Result')) {
-          console.log(`[edogawa] Next 异常响应 (${p.startDate}): ${nextBody.slice(0, 120)}`)
+          console.log(`[edogawa]${tag} Next 异常响应 (${p.startDate}): ${nextBody.slice(0, 120)}`)
           continue
         }
         const nextInfo = JSON.parse(JSON.parse(nextBody))
         if (nextInfo.Result !== 'Ok') {
-          console.log(`[edogawa] Next 批次失败 (${p.startDate}, ${i}): ${JSON.stringify(nextInfo.Information)}`)
+          console.log(`[edogawa]${tag} Next 批次失败 (${p.startDate}, ${i}): ${JSON.stringify(nextInfo.Information)}`)
           continue
         }
         const timeUrl = nextInfo.Information?.MessageId || ''
@@ -171,31 +212,13 @@ class EdogawaAdapter {
           res = await req(timeUrl.startsWith('.') ? '/user/' + timeUrl.slice(2) : timeUrl)
           timeHtml = await res.text()
         } catch (e) {
-          console.log(`[edogawa] 时间页请求失败: ${e.message}`)
+          console.log(`[edogawa]${tag} 时间页请求失败: ${e.message}`)
           continue
         }
         slots.push(...parseTimePage(timeHtml))
       }
     }
-    console.log(`[edogawa] ${selected.length} 设施 ${this._scanDays}天窗口(${periodsToScan.length}期), some cells: ${someTotal}`)
-    if (someTotal === 0) {
-      console.log(`[edogawa] ${selected.length} 设施 ${this._scanDays}天窗口内无 some 空位`)
-      return []
-    }
-    // 打场地组标签（硬地/人工芝等），拼接时同组才拼，避免混合类型拼成一段
-    for (const s of slots) {
-      s.group = core.resolveCourtGroup(s.court, s.place, platformConfig)
-    }
-    // 合并前的原始小时格：monitor 用它在「查看空位」里按其它阈值临时重合并，
-    // 这样按 3h/4h 查看无需改配置、也无需重新抓取。
-    this.rawCells = slots
-    const merged = core.mergeContiguousSlots(slots, this._minMinutes, this._goldenFilter)
-    if (merged.length !== slots.length) {
-      const goldenNote = this._goldenFilter.length ? `, 黄金时段 ${this._goldenFilter.join('/')}` : ''
-      console.log(`[edogawa] 合并连续时段: ${slots.length} → ${merged.length} (阈值 ${this._minMinutes / 60}h${goldenNote})`)
-    }
-    console.log(`[edogawa] 计算耗时: ${formatElapsed(Date.now() - calcStart)}`)
-    return merged
+    return { slots, someTotal, selectedCount: selected.length, periodCount: periodsToScan.length }
   }
 
   async book(slotData, platformConfig) {
@@ -223,6 +246,17 @@ class EdogawaAdapter {
   }
 }
 
+// 场馆拆组（确定性）：≤2 个场馆不拆（单 session，行为与并行化之前一致）；
+// ≥3 个按配置顺序交替分配到 2 组（[A,B,C,D] → {A,C} / {B,D}），让 some 格
+// 负载大致均衡（实测分布下交替分组两组约 204 / 157 格）。分组只看配置顺序，
+// 不依赖运行时数据，保证每轮拆法稳定、日志可对照。
+function splitTargetGroups(targets) {
+  if (!Array.isArray(targets) || targets.length <= 2) return [targets]
+  const groups = [[], []]
+  targets.forEach((t, i) => groups[i % 2].push(t))
+  return groups
+}
+
 // ms → "40s" / "1m20s"
 function formatElapsed(ms) {
   const s = Math.round(ms / 1000)
@@ -231,4 +265,4 @@ function formatElapsed(ms) {
   return m > 0 ? `${m}m${String(rem).padStart(2, '0')}s` : `${s}s`
 }
 
-module.exports = { create }
+module.exports = { create, splitTargetGroups }
