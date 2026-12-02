@@ -27,7 +27,7 @@
  * 自身不执行任何 Playwright 预约操作
  * 不处理 Telegram 用户交互（由 telegram-bot 处理）
  */
-// 日志时间戳前缀（PR #30）：必须最先装——pm2 文件日志每行带 [YYYY-MM-DD HH:mm:ss JST]
+// 日志时间戳前缀（PR #30，PR #31 瘦身为 [MM.DD HH:mm:ss]）：必须最先装——pm2 文件日志每行带
 require('@tennis-bot/utils/log-timestamp').installLogTimestamps()
 require('@tennis-bot/config/loadEnv')()
 const fs = require('fs')
@@ -50,7 +50,7 @@ const {
   isSlotBooked, isReleaseWeekendScanWindow, RELEASE_WEEKEND_SCAN_START_MIN,
   mergeScanBaseline, countWeekendUids
 } = require('@tennis-bot/utils')
-const { createTransitionTracker } = require('@tennis-bot/utils/log-timestamp')
+const { createTransitionTracker, formatDurationShort } = require('@tennis-bot/utils/log-timestamp')
 const { fetchBearDayBlocks } = require('./tennisbear')
 const { notifyBookingConfigReload } = require('./booking-notify')
 
@@ -1136,7 +1136,7 @@ async function triggerReleaseReminder(name, rr) {
         `下面先推周末/祝日空位，到点再点预约。`,
         { parse_mode: 'Markdown' }
       )
-      releaseMilestone(name, '放号提醒已发')
+      releaseMilestone(name, '提醒 已发')
     } catch (e) {
       console.log(`[放号提醒] ${name} 提醒发送失败:`, e.message)
     }
@@ -1183,11 +1183,16 @@ const releaseGrabbedDay = new Map() // platform -> dayKey（当日已开抢）
 const releaseTargets = new Map() // platform -> { dayKey, targets, at }（at = 锁定时刻，全量扫描刷基线判定用）
 const releasePrepared = new Map() // platform -> { dayKey, count }（当日预热完成数；count>0 才提前开抢）
 
-// 放号日里程碑日志（PR #30）：统一标签 [放号日节点]，回溯时 grep 一个标签就能
-// 拉出放号日完整时间线（定向扫描/补全量/周末限定模式/提醒/预热/开抢/静默窗口）。
+// 放号日里程碑日志（PR #30 打点，PR #31 瘦身）：统一标签 [放号] + 短句
+// （节点名 + 关键键值），回溯时 grep 一个标签就能拉出放号日完整时间线
+// （定向扫描/补全量/周末模式/提醒/预热/开抢/静默）。
 // 只复用已有事件点打点，不新增请求、不改调用顺序（纯日志层）。
 function releaseMilestone(name, text) {
-  console.log(name ? `[放号日节点] ${name} ${text}` : `[放号日节点] ${text}`)
+  console.log(`[放号] ${text}`)
+}
+// 逐目标短标签：短场馆名+面 月-日 时段（如「谷河内Ｂ面 01-15 12:00-14:00」）
+function milestoneSlotLabel(t) {
+  return `${placeShort(t.place)}${t.court || ''} ${String(t.date || '').slice(5)} ${t.time || ''}`
 }
 // 模式进出只在切换时打一行（不每轮刷屏）：周末限定扫描按平台跟踪，静默窗口全局一个
 const weekendScanModeTrackers = new Map() // platform -> createTransitionTracker
@@ -1306,7 +1311,7 @@ async function runReleaseTargetScan(name) {
   const releaseMonth = getReleaseMonthPrefix()
   st.releaseScanning = true
   const scanStartedAt = Date.now()
-  releaseMilestone(name, `定向扫描开始（放号月 ${releaseMonth}）`)
+  releaseMilestone(name, `定向扫描 开始 月=${releaseMonth}`)
   try {
     const slots = await adapter.fetchSlots(platformConfig, { releaseMonth })
     const enriched = enrichSlots(slots, name, platformConfig)
@@ -1330,11 +1335,11 @@ async function runReleaseTargetScan(name) {
       } catch (e) { console.log(`[放号抢] ${name} 锁定消息发送失败:`, e.message) }
     }
     console.log(`[放号抢] ${name} 定向扫描锁定 ${targets.length} 个目标（${releaseMonth}）`)
-    releaseMilestone(name, `定向扫描成功 锁定 ${targets.length} 个目标 耗时 ${formatDuration(Date.now() - scanStartedAt)}`)
+    releaseMilestone(name, `定向扫描 成功 锁定${targets.length} ${formatDurationShort(Date.now() - scanStartedAt)}`)
     return true
   } catch (e) {
     console.log(`[放号抢] ${name} 定向扫描失败:`, e.message)
-    releaseMilestone(name, `定向扫描失败：${e.message} 耗时 ${formatDuration(Date.now() - scanStartedAt)}`)
+    releaseMilestone(name, `定向扫描 失败 ${e.message} ${formatDurationShort(Date.now() - scanStartedAt)}`)
     return false
   } finally {
     st.releaseScanning = false
@@ -1360,7 +1365,7 @@ async function runParallelReleaseGrab(targets, name) {
   const attempt = async (t) => {
     const attemptStartedAt = Date.now()
     const r = await callBookingService(t, name)
-    releaseMilestone(name, `目标 ${t.place} ${t.date} ${t.time} ${r.success ? '成功' : `失败：${r.message || '未知'}`}（常规并行抢）耗时 ${formatDuration(Date.now() - attemptStartedAt)}`)
+    releaseMilestone(name, `抢 ${r.success ? '✓' : '✗'} ${milestoneSlotLabel(t)}${r.success ? '' : ` ${r.message || '未知'}`} ${formatDurationShort(Date.now() - attemptStartedAt)}`)
     if (r.success) {
       autoBookedUIDs.add(t.uid)
       const dk = parseSlotDayKey(t)
@@ -1408,7 +1413,7 @@ async function runReleaseGrab(name) {
     const chatId = getPlatformChatId(name)
     if (targets.length === 0) {
       releaseGrabbedDay.set(name, dayKey)
-      releaseMilestone(name, '开抢结束 目标 0 个（无可抢目标）')
+      releaseMilestone(name, '开抢 结束 目标0')
       if (b && chatId) {
         try { await b.sendMessage(chatId, `🎯 *放号开抢*\n━━━━━━━━━━━━━━\n今日放号无可抢目标。`, { parse_mode: 'Markdown' }) } catch (e) { console.log(`[放号抢] ${name} 消息发送失败:`, e.message) }
       }
@@ -1418,7 +1423,7 @@ async function runReleaseGrab(name) {
     const prep = releasePrepared.get(name)
     const hasPrepared = prep && prep.dayKey === dayKey && prep.count > 0
     grabStartedAt = Date.now()
-    releaseMilestone(name, `开抢开始 目标 ${targets.length} 个（${hasPrepared ? '预热单会话顺序抢' : '常规并行抢'}）`)
+    releaseMilestone(name, `开抢 开始 目标${targets.length}`)
     let results
     if (hasPrepared) {
       // 单会话顺序抢：一次调用，booking-service 内按优先级逐个抢（每批 1 个，一次申请只约一个）
@@ -1465,11 +1470,11 @@ async function runReleaseGrab(name) {
       } catch (e) { console.log(`[放号抢] ${name} 结果消息发送失败:`, e.message) }
     }
     console.log(`[放号抢] ${name} 结果：成功 ${ok.length}，失败 ${ng.length}`)
-    releaseMilestone(name, `开抢结束 成功 ${ok.length} / 失败 ${ng.length} 总耗时 ${formatDuration(Date.now() - grabStartedAt)}`)
+    releaseMilestone(name, `开抢 结束 成功${ok.length} 失败${ng.length} ${formatDurationShort(Date.now() - grabStartedAt)}`)
     setTimeout(() => scanPlatform(name, { forcePush: true }), 1000)
   } catch (e) {
     console.log(`[放号抢] ${name} 开抢异常:`, e.message)
-    releaseMilestone(name, `开抢异常：${e.message}`)
+    releaseMilestone(name, `开抢 异常 ${e.message}`)
   } finally {
     st.releaseGrabbing = false
   }
@@ -1491,7 +1496,7 @@ async function prepareReleaseTargets(name) {
     const locked = releaseTargets.get(name)
     const firstSlot = locked && locked.dayKey === dayKey && Array.isArray(locked.targets) && locked.targets.length > 0 ? locked.targets[0] : null
     console.log(`[放号预热] ${name} 开始预热单会话（先登录，常驻${firstSlot ? `首个目标的时间选择页（${firstSlot.place} ${firstSlot.date}）` : ' Home'}）`)
-    releaseMilestone(name, '预热开始（单会话登录，结果与方式/耗时见 booking-service 日志）')
+    releaseMilestone(name, '预热 开始')
     const r = await callBookingPrepare(name, firstSlot)
     const ok = r && r.success ? 1 : 0
     releasePrepared.set(name, { dayKey, count: ok })
@@ -1512,9 +1517,7 @@ async function prepareReleaseTargets(name) {
 function noteQuietWindowMilestone() {
   const on = isReleaseQuietWindow()
   if (!quietWindowTracker.update(on)) return
-  releaseMilestone(null, on
-    ? '进入静默窗口（11:45–12:10，不启新扫描、暂停持续推送）'
-    : '退出静默窗口，恢复常规扫描与持续推送')
+  releaseMilestone(null, on ? '静默 开' : '静默 关')
 }
 
 // 每 30s 轮询：放号日 11:00（RELEASE_SCAN_AT）定向扫描锁定目标，12:00（OPEN_AT）自动开抢。
@@ -1559,13 +1562,13 @@ function checkReleaseFlow() {
       const lockedAt = releaseTargets.get(name)?.at || 0
       if (st && st.lastFullScanAt > lockedAt) {
         releaseFullScanDay.set(name, dayKey)
-        releaseMilestone(name, '补全量扫描完成（定向扫描后已由常规全量扫描完成，基线已刷新）')
+        releaseMilestone(name, '补全量 完成')
       } else if (st && !st.scanning && !st.releaseScanning && !st.autoBooking && !st.paused && platformConfig.enabled !== false) {
         console.log(`[放号抢] ${name} 定向扫描后补一轮全量扫描（11:30 前刷基线）`)
         const fullScanStartedAt = Date.now()
-        releaseMilestone(name, '补全量扫描开始（11:30 前刷基线）')
+        releaseMilestone(name, '补全量 开始')
         scanPlatform(name)
-          .then(() => releaseMilestone(name, `补全量扫描完成 耗时 ${formatDuration(Date.now() - fullScanStartedAt)}`))
+          .then(() => releaseMilestone(name, `补全量 完成 ${formatDurationShort(Date.now() - fullScanStartedAt)}`))
           .catch(e => console.log(`[放号抢] ${name} 全量扫描补跑失败:`, e.message))
       }
     }
@@ -1955,9 +1958,7 @@ function noteWeekendScanMode(name, weekendScan) {
   let tr = weekendScanModeTrackers.get(name)
   if (!tr) { tr = createTransitionTracker(); weekendScanModeTrackers.set(name, tr) }
   if (!tr.update(weekendScan)) return
-  releaseMilestone(name, weekendScan
-    ? '进入周末限定扫描模式（11:30–12:30 只扫周末/祝日）'
-    : '退出周末限定扫描模式，恢复全量扫描（12:30）')
+  releaseMilestone(name, weekendScan ? '周末模式 开' : '周末模式 关')
 }
 
 /**

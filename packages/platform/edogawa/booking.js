@@ -49,10 +49,11 @@ function getGrabDeadlineMs(platformConfig, now = Date.now()) {
   return getReleaseOpenMs(platformConfig, now) + 30 * 60 * 1000
 }
 
-// 耗时展示（与 monitor 的 formatDuration 同风格）：ms → "6s" / "4m31s"（里程碑日志用）
+// 里程碑短耗时（PR #31，与 utils/log-timestamp 的 formatDurationShort 同口径）：
+// <60s 一位小数秒（2.9s），≥60s 用 XmSSs（2m38s）。仅里程碑日志用。
 function fmtDurationMs(ms) {
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`
   const s = Math.round(ms / 1000)
-  if (s < 60) return `${s}s`
   const m = Math.floor(s / 60)
   return `${m}m${String(s % 60).padStart(2, '0')}s`
 }
@@ -1298,6 +1299,8 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
   //   后本轮 req 换成浏览器 context 的 req（与浏览器同一会话），后续
   //   批次的 API 链与 UI 回退都继续用这套浏览器会话，不再回 HTTP 会话。
   const isHttp = !!prepared.httpSession
+  // 里程碑逐目标短标签：短场馆名+面 月-日 时段（如「谷河内Ｂ面 01-15 12:00-14:00」）
+  const msLabel = s => `${platformConfig?.PLACE_MAP?.[s.place]?.short || s.place}${s.court || ''} ${String(s.date || '').slice(5)} ${s.time || ''}`
   const grabStartedAt = Date.now()
   let deadlineHit = false
   let page = isHttp ? null : prepared.page
@@ -1356,12 +1359,12 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
           const fee = !feeGiven ? (r.fee || null) : null
           feeGiven = true
           results.push({ slot: s, success: true, message: r.message, fee })
-          // 放号日里程碑（PR #30）：逐目标一行结果（批内多目标共用本批耗时）
-          console.log(`[放号日节点] 目标 ${s.place} ${s.date} ${s.time} 成功 耗时 ${fmtDurationMs(Date.now() - batchStartedAt)}`)
+          // 放号日里程碑（PR #30 打点，PR #31 短句）：逐目标一行结果（批内多目标共用本批耗时）
+          console.log(`[放号] 抢 ✓ ${msLabel(s)} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
         } else {
           const reason = droppedMap.get(s.uid) || r.message
           results.push({ slot: s, success: false, message: reason, fee: null })
-          console.log(`[放号日节点] 目标 ${s.place} ${s.date} ${s.time} 失败：${reason} 耗时 ${fmtDurationMs(Date.now() - batchStartedAt)}`)
+          console.log(`[放号] 抢 ✗ ${msLabel(s)} ${reason} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
         }
       }
       // 回到 Home 再抢下一批：预约完成后站点不接受直接进设施选择页
@@ -1389,7 +1392,7 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
   }
   const okCount = results.filter(r => r.success).length
   console.log(`[edogawa] 预热顺序抢结束：成功 ${okCount}/${slots.length} 个`)
-  console.log(`[放号日节点] 开抢结束（预热单会话）成功 ${okCount} / 失败 ${results.length - okCount} 总耗时 ${fmtDurationMs(Date.now() - grabStartedAt)}${deadlineHit ? '（已到截止，剩余目标未抢）' : ''}`)
+  console.log(`[放号] 开抢 结束 成功${okCount} 失败${results.length - okCount} ${fmtDurationMs(Date.now() - grabStartedAt)}${deadlineHit ? ' 已到截止' : ''}`)
   return {
     success: okCount > 0,
     results,
