@@ -4,12 +4,15 @@
  * 扫描（场馆 ≥3 时拆 2 个独立 session 并行，各 session 内 6 请求导航 + 批处理 Next）：
  *  Home → SearchByFacilityCategory → SelectFacility(勾选本组设施) → Next
  *    → SelectDays → SearchCondition(1ヶ月视图) → Next(勾选 some cell) → 时间页
+ * 选项：{ releaseMonth } 只查放号月一期；{ weekendOnly } 只查周末/祝日（平日 cell
+ * 不进 Next 批次，放号日 11:30–12:30 由 monitor 传入）。
  *
  * 预约（复用 flow 导航 → Playwright 驱动页面）见 ./booking.js。
  *
  * 每次扫描必须用全新 cookie jar：失败的 POST 会污染 session 导致 NRE 500。
  */
 const core = require('@tennis-bot/core')
+const { isWeekendOrHoliday } = require('@tennis-bot/utils')
 const {
   USER_AGENT,
   navigateToMonth,
@@ -80,6 +83,9 @@ class EdogawaAdapter {
       ? platformConfig.GOLDEN_TIME_FILTER
       : []
 
+    if (options.weekendOnly) {
+      console.log('[edogawa] 周末/祝日限定扫描（放号日窗口）：平日 some 格不查 Next')
+    }
     try {
       return await this._scan(targets, platformConfig, options)
     } catch (e) {
@@ -179,7 +185,17 @@ class EdogawaAdapter {
     let someTotal = 0
     for (const p of periodsToScan) {
       const month = await queryMonth(req, formFields, token3, p.startDate, p.displayTerm, { throwOnError: true })
-      const cells = collectSomeCells(month, p.startDate, p.endDate)
+      let cells = collectSomeCells(month, p.startDate, p.endDate)
+      // 周末限定（放号日 11:30–12:30，monitor 传入）：在适配器层就把平日 cell 剔掉，
+      // 平日 some 格根本不进 Next 批次——省的是真实请求量，不是扫回来再过滤。
+      // 判定口径与 monitor 一致（isWeekendOrHoliday：土/日 + 日本祝日表）。
+      if (options.weekendOnly) {
+        const all = cells.length
+        cells = cells.filter(c => isWeekendOrHoliday({ date: String(c.cell?.UseDate || '').slice(0, 10) }))
+        if (cells.length !== all) {
+          console.log(`[edogawa]${tag} 周末限定 ${p.startDate}: some ${all} → ${cells.length}（平日跳过 Next）`)
+        }
+      }
       someTotal += cells.length
       for (let i = 0; i < cells.length; i += BATCH) {
         const batch = cells.slice(i, i + BATCH)

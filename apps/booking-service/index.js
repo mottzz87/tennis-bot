@@ -27,6 +27,7 @@ const { parseSlotDayKey, parseSlotStartDateTimeSafe, slotToken, isReleaseWindow,
 const ConfigManager = require('@tennis-bot/config')
 const { reconcileBookedSlots } = require('./sync')
 const { createConfigReloader } = require('./config-reload')
+const { preparedExpireAt } = require('./park-policy')
 const fs = require('fs')
 const path = require('path')
 
@@ -98,13 +99,14 @@ const activeTasks = new Map() // key -> { platform, slot, startedAt }
 const MAX_CONCURRENT = Number(process.env.BOOKING_MAX_CONCURRENT) > 0 ? Number(process.env.BOOKING_MAX_CONCURRENT) : 3
 const RETRYABLE_BOOKING_MESSAGE = /timeout|timed out|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up|net::ERR|navigation failed|50[0-9]/i
 
-// 放号窗口预热会话（单会话：仅放号日 11:45 由 monitor 创建，抢场后或 30 分钟后销毁；
+// 放号窗口预热会话（单会话：仅放号日 11:45 由 monitor 创建，抢场取走后由抢场路径
+// 负责关闭；未被取走时在「抢场截止 + 5 分钟」销毁，兜底下限 30 分钟；
 // 日常不保留登录会话，扫描仍走游客流程）
 // 单点登录限制：同一账号只能有一个会话，多浏览器会互相顶掉，所以只常驻一个。
 let parkedSession = null // { browser, context, page, homeUrl, deadlineMs, loginVerified, preparedAt, keepAliveTimer, expireTimer }
 let preparing = false // 正在 prepare（防重复并发）
-const PREPARED_TTL_MS = 30 * 60 * 1000 // 11:45 创建 → 约 12:15 过期
 const PREPARED_KEEPALIVE_MS = 3 * 60 * 1000 // 每 3 分钟刷新一次 Home，保持会话新鲜
+// 硬销毁上限见 ./park-policy（preparedExpireAt：截止 + 5 分钟与 30 分钟兜底取较晚者）
 let batchRunning = false // 批量顺序抢进行中（防重复调用）
 
 // ===== 官网预约同步（江户川，只读）=====
@@ -179,12 +181,16 @@ function parkSession(session) {
       .then(() => console.log(`[booking-service] 预热会话保活：刷新 ${entry.timeUrl ? '时间选择页' : 'Home'}`))
       .catch(e => console.log('[booking-service] 预热会话保活失败:', e.message))
   }, PREPARED_KEEPALIVE_MS)
+  // 硬销毁上限必须晚于抢场循环截止（deadlineMs = OPEN_AT+30 分）：计算见
+  // ./park-policy 的 preparedExpireAt。抢场开始时 takeParkedSession 会清掉
+  // 本定时器，循环结束后由抢场路径关浏览器。
+  const expireAt = preparedExpireAt(entry)
   entry.expireTimer = setTimeout(() => {
     console.log('[booking-service] 预热会话过期，关闭')
     closeParkedSession()
-  }, PREPARED_TTL_MS)
+  }, Math.max(expireAt - Date.now(), 0))
   parkedSession = entry
-  console.log(`[booking-service] 预热单会话已常驻 ${entry.timeUrl ? `时间选择页（${entry.parkedTarget?.place} ${entry.parkedTarget?.date}）` : 'Home'}（保活 3 分钟，30 分钟后过期）`)
+  console.log(`[booking-service] 预热单会话已常驻 ${entry.timeUrl ? `时间选择页（${entry.parkedTarget?.place} ${entry.parkedTarget?.date}）` : 'Home'}（保活 3 分钟，${new Date(expireAt).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false })} JST 过期）`)
 }
 
 // 取走预热会话（抢场时调用；取走后不再保活/过期，浏览器由抢场路径负责关闭）
@@ -574,8 +580,9 @@ const server = http.createServer(async (req, res) => {
 async function start() {
   await loadConfig()
   // 批量顺序抢一次调用可能耗时数分钟（逐批抢）：放宽 HTTP 服务端超时
-  // （Node 默认 requestTimeout 300s，12:10 截止的整轮最长约 11 分钟）。
-  server.requestTimeout = 15 * 60 * 1000
+  // （Node 默认 requestTimeout 300s；12:30 截止的整轮 11:59 起最长约 31 分钟，
+  // 与 monitor 侧批量调用超时同为 40 分钟，两边对齐）。
+  server.requestTimeout = 40 * 60 * 1000
   server.headersTimeout = 120 * 1000
   server.listen(PORT, () => {
     console.log(`[booking-service] 启动于 http://localhost:${PORT}`)

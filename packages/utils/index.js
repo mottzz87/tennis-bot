@@ -511,6 +511,59 @@ function isSlotBooked(slot, bookedKeys) {
   return false
 }
 
+// uid（place_court_date_time）内嵌的 ISO 日期是否周末/祝日。
+// uid 的段数不固定（place 名将来可能带下划线），按「首个 YYYY-MM-DD 段」定位日期。
+function isWeekendOrHolidayUid(uid) {
+  const part = String(uid || '').split('_').find(p => /^\d{4}-\d{2}-\d{2}$/.test(p))
+  return part ? isWeekendOrHoliday({ date: part }) : false
+}
+
+// uid 集合里周末/祝日 uid 的个数（周末限定扫描时给暴跌保护按切片口径算基线用）
+function countWeekendUids(uids) {
+  let n = 0
+  for (const u of uids || []) if (isWeekendOrHolidayUid(u)) n++
+  return n
+}
+
+// 放号日周末限定扫描窗口（JST）：11:30–12:30（用户定的放号日节奏，2026-12-02）。
+// 时间线：11:00 定向扫描 + 一轮全量（刷基线）→ 11:30 起常规扫描只查周末/祝日
+// （适配器层跳过平日 some 格的 Next 批次，轮次短、刷新快、官网压力小）→ 12:30 恢复全量。
+// 与 isReleaseWindow（REMIND_AT 起 WINDOW_MINUTES，当前 [11:40,12:20)）是两个独立窗口：
+// 后者只限制「全量扫描结果的推送范围」和预订路径的操作停顿覆盖；本窗口限制的是
+// 「扫描范围本身」。窗口内扫回来的本来就只有周末/祝日，两者时间重叠也不冲突。
+// rr 为平台 RELEASE_REMINDER 原始配置；未配置/非法 → 恒 false（非放号日零影响）。
+const RELEASE_WEEKEND_SCAN_START_MIN = 11 * 60 + 30
+const RELEASE_WEEKEND_SCAN_END_MIN = 12 * 60 + 30
+function isReleaseWeekendScanWindow(rr, now = Date.now()) {
+  const r = normalizeReleaseReminder(rr)
+  if (!r) return false
+  const t = now instanceof Date ? now.getTime() : now
+  const p = jstParts(t)
+  if (p.d !== r.day) return false
+  const cur = p.h * 60 + p.mi
+  return cur >= RELEASE_WEEKEND_SCAN_START_MIN && cur < RELEASE_WEEKEND_SCAN_END_MIN
+}
+
+// 扫描基线切片合并（PR #11 红线）：weekendOnly 时只替换基线中的周末/祝日切片，
+// 平日 uid 原样保留——窗口内没扫平日，平日空位不得被误判「消失」；12:30 后第一轮
+// 全量扫描也能干净接管（平日 uid 还在基线里，不会全量重推）。
+// weekendOnly=false 时与全量语义完全一致：nextUids = 本轮全部 uid，
+// removedUids = 基线里本轮不再出现的全部 uid（顺序与基线一致）。
+// prevUids: 上一轮基线 uid 集合；newSlots: 本轮 filtered 空位（取 .uid）。
+function mergeScanBaseline(prevUids, newSlots, options = {}) {
+  const weekendOnly = options.weekendOnly === true
+  const newUids = new Set()
+  for (const d of newSlots || []) if (d && d.uid) newUids.add(d.uid)
+  const removedUids = []
+  const nextUids = new Set(newUids)
+  for (const u of prevUids || []) {
+    if (newUids.has(u)) continue
+    if (weekendOnly && !isWeekendOrHolidayUid(u)) { nextUids.add(u); continue }
+    removedUids.push(u)
+  }
+  return { nextUids, removedUids }
+}
+
 module.exports = {
   slotToken,
   sleep,
@@ -549,5 +602,11 @@ module.exports = {
   isSuspiciousScanDrop,
   isPersistentPushEnabled,
   isSlotBooked,
+  isWeekendOrHolidayUid,
+  countWeekendUids,
+  isReleaseWeekendScanWindow,
+  RELEASE_WEEKEND_SCAN_START_MIN,
+  RELEASE_WEEKEND_SCAN_END_MIN,
+  mergeScanBaseline,
   WEEKDAY_JP
 }
