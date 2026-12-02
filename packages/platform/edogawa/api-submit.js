@@ -688,10 +688,16 @@ function buildTimeNextPayload(harvest, slotData) {
  * @param {Page} [page] - 当前停在详情页的页面（只读它的 HTML，不驱动表单）
  * @param {string} [html] - 详情页 HTML（与 page 二选一，优先）
  * @param {Object} platformConfig - BOOK_PEOPLE / BOOK_EVENT_NAME / BOOK_PURPOSE
- * @returns {Promise<{ok:true, completeUrl:string} | {ok:false, stage:string, message:string}>}
- *   stage: harvest | validate | next | exception —— 任一失败都可安全回退 UI 路径
- *   （失败时页面仍停在详情页，未产生提交；Next 已发出但结果不明的情况与 UI
- *   路径的「结果无法确认」同级，后续由官网预约同步对账兜底）。
+ * @returns {Promise<{ok:true, completeUrl:string} | {ok:false, stage:string, kind:string, message:string}>}
+ *   stage: harvest | validate | next | exception。
+ *   kind: business | technical —— 供 bookOneBatch 决定是否回退 UI：
+ *   只有 next 阶段收到官网可解析的 Result 非 Ok（明确业务拒绝）才是
+ *   business：Validate 已通过说明申请数据本身没问题，Next 被拒只能是
+ *   可用性/数量类业务规则，UI 提交同一申请必然同拒，不回退。其余失败
+ *   （harvest 不全、validate 被拒、5xx/响应不可解析、异常）都是
+ *   technical，照旧回退 UI 路径（失败时页面仍停在详情页，未产生提交；
+ *   Next 已发出但结果不明的情况与 UI 路径的「结果无法确认」同级，
+ *   后续由官网预约同步对账兜底）。
  */
 async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
   try {
@@ -702,7 +708,7 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
       eventName: platformConfig.BOOK_EVENT_NAME || undefined,
       purposeLabel: platformConfig.BOOK_PURPOSE || undefined
     })
-    if (!built.ok) return { ok: false, stage: 'harvest', message: built.reason }
+    if (!built.ok) return { ok: false, stage: 'harvest', kind: 'technical', message: built.reason }
     console.log(`[edogawa] API 直提：收割字段 ${built.meta.fieldCount} 个（利用枠 ${built.meta.itemCount}，用途${built.meta.purposeMatched ? `命中 ${built.meta.purposeGroups} 组` : '未命中，保持页面原值'}），发 Validate`)
 
     const vRes = await req(`${DETAIL_PATH}/Validate`, {
@@ -713,11 +719,14 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
     const vStatus = typeof vRes.status === 'function' ? vRes.status() : 0
     const vText = await vRes.text()
     if (vStatus >= 400) {
-      return { ok: false, stage: 'validate', message: `Validate HTTP ${vStatus}: ${vText.slice(0, 120)}` }
+      return { ok: false, stage: 'validate', kind: 'technical', message: `Validate HTTP ${vStatus}: ${vText.slice(0, 120)}` }
     }
     const v = parseValidateResponse(vText)
     if (!v.ok) {
-      return { ok: false, stage: 'validate', message: `Validate 未通过（Result=${v.result || '?'}）${v.message ? ': ' + v.message : ''}` }
+      // validate 阶段被拒可能是我方载荷问题（字段顺序/取值），UI 用真实
+      // 表单交互有机会成功 → 一律 technical、回退 UI（2026-12-02 同意
+      // 条款顺序 bug 的 E-203-000044 就是这一类）。
+      return { ok: false, stage: 'validate', kind: 'technical', message: `Validate 未通过（Result=${v.result || '?'}）${v.message ? ': ' + v.message : ''}` }
     }
 
     const nRes = await req(`${DETAIL_PATH}/Next`, {
@@ -748,13 +757,31 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
       return { ok: true, completeUrl: finalUrl }
     }
     const snippet = stripTags(nText).replace(/\s+/g, ' ').trim().slice(0, 150)
+    // 失败分类（bookOneBatch 据此决定是否回退 UI）：响应里有可解析的
+    // 站点 Result 且非 Ok = 官网明确业务拒绝。Validate 已通过说明申请
+    // 数据本身没问题，Next 被拒只能是可用性/数量类业务规则，UI 提交
+    // 同一申请必然同拒（2026-12-02 Variant C 模拟实测：数量超限
+    // 「同一時間帯で予約可能な数量を超えているため」被拒后回退 UI 同错
+    // 再拒，整单白耗约 24 秒）→ kind:'business'，不回退。
+    // 其余形态（5xx、响应不可解析、Result=Ok 但去向不明）都是技术性
+    // 失败 → kind:'technical'，照旧回退 UI。
+    if (parsed.result !== null && !parsed.ok) {
+      const detail = parsed.message || snippet
+      return {
+        ok: false,
+        stage: 'next',
+        kind: 'business',
+        message: `Next 被官网业务拒绝（Result=${parsed.result}）${detail ? ': ' + detail : ''}`
+      }
+    }
     return {
       ok: false,
       stage: 'next',
+      kind: 'technical',
       message: `Next 后未到达完成页（HTTP ${nStatus || '?'}，url=${finalUrl || '未知'}）${snippet ? ': ' + snippet : ''}`
     }
   } catch (e) {
-    return { ok: false, stage: 'exception', message: e.message }
+    return { ok: false, stage: 'exception', kind: 'technical', message: e.message }
   }
 }
 

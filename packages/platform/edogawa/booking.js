@@ -1087,6 +1087,9 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
       // 是 2026-11-12 放号高压下最容易卡死的两页（整页加载/渲染/填表），
       // 接口链只传字段数据。任一步失败都落回下面的浏览器链（选格分类、
       // 尚未开放的 2 秒重试、UI 填表回退全部沿用既有逻辑），不中断批量。
+      // 唯一例外：submitViaApi 在 Next 阶段被官网业务拒绝
+      // （kind='business'）时不回退——同一申请走 UI 必然同拒，直接判
+      // 该目标失败、换下一个（见下方分支与 api-submit 的分类注释）。
       // 批次恒为 1 个时段（BATCH_SLOTS_PER_APPLICATION=1）；多时段批次
       // 防御性地直接走浏览器链。
       if (batch.length === 1) {
@@ -1108,6 +1111,21 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
               fee: apiFee,
               booked: [slot],
               dropped: []
+            }
+          }
+          if (api.kind === 'business') {
+            // 官网业务拒绝（Next 阶段，api.message 带官网原错误）：Validate
+            // 已通过、申请数据无误，被拒只能是可用性/数量类规则，浏览器链
+            // 提交同一申请必然同拒（2026-12-02 模拟实测白耗约 24 秒）。
+            // 不回退、不重试，直接判该目标失败，由批量循环换下一个目标。
+            console.log(`[edogawa] API 直提被官网业务拒绝，不回退 UI（${batchLabel}）: ${api.message}`)
+            await captureFailureEvidence(page, label)
+            return {
+              success: false,
+              message: `官网业务拒绝: ${api.message}`,
+              fee: null,
+              booked: [],
+              dropped: [{ slot, reason: api.message }]
             }
           }
           console.log(`[edogawa] API 直提（html）未成功（${api.stage}: ${api.message}），回退浏览器路径`)
@@ -1151,10 +1169,12 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
       await clickNext(page, { fast: true })
       // API 直提优先（放号路径专用，2026-12-02 用户拍板 B 方案）：详情页字段
       // 收割 → Validate → Next，全程走同一 context 的 HTTP 请求，不再驱动
-      // 页面表单（2026-11-12 实战中 UI 填表是主要流程性失败点）。任一步失败
-      // 都回退到下面的 UI 路径（fillApplyDetail+submitApply）完成本批，
+      // 页面表单（2026-11-12 实战中 UI 填表是主要流程性失败点）。失败时
+      // 回退到下面的 UI 路径（fillApplyDetail+submitApply）完成本批，
       // 不中断批量；回退后失败分类/重试沿用既有逻辑（submitApply 的结果
-      // 判断、时刻前 2 秒重试等都不变）。费用：API 成功时去完成页抓
+      // 判断、时刻前 2 秒重试等都不变）。唯一例外：Next 阶段被官网业务
+      // 拒绝（kind='business'）不回退 UI 填表——同一申请必然同拒，直接
+      // 判该目标失败。费用：API 成功时去完成页抓
       // extractFee，抓不到置 null（后续官网预约同步会从预约列表对账）。
       let fee = null
       let result = null
@@ -1166,6 +1186,19 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
           fee = await extractFee(page)
         }
         result = { ok: true, url: api.completeUrl, note: 'API直提' }
+      } else if (api.kind === 'business') {
+        // 官网业务拒绝（Next 阶段，api.message 带官网原错误）：与全接口链
+        // 处同一规则——UI 填表提交同一申请必然同拒，不回退、不重试，
+        // 直接判该目标失败，由批量循环换下一个目标。
+        console.log(`[edogawa] API 直提被官网业务拒绝，不回退 UI 填表（${batchLabel}）: ${api.message}`)
+        await captureFailureEvidence(page, label)
+        return {
+          success: false,
+          message: `官网业务拒绝: ${api.message}`,
+          fee: null,
+          booked: [],
+          dropped: selected.map(s => ({ slot: s, reason: api.message })).concat(incomplete)
+        }
       } else {
         console.log(`[edogawa] API 直提未成功（${api.stage}: ${api.message}），回退 UI 路径`)
         await fillApplyDetail(page, platformConfig)
@@ -1241,6 +1274,7 @@ module.exports = {
   bookSlot,
   prepareSession,
   bookBatchesWithPreparedSession,
+  bookOneBatch,
   groupSlotsIntoBatches,
   BATCH_SLOTS_PER_APPLICATION,
   SINGLE_DAY_TERM,
