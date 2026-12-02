@@ -550,6 +550,36 @@ async function quickSchedule(bot, chatId) {
   }
 }
 
+// 放号指定抢单（PR #34）：/pool 与面板「放号抢场」共用——生成并推送候选池
+async function quickReleasePool(bot, chatId) {
+  try {
+    const res = await monitorApi('POST', '/api/release/pool', {})
+    await bot.sendMessage(chatId, res.data?.success
+      ? '🎯 正在生成放号候选池，完成后会推送带 🎯 按钮的消息，点选你要抢的场次（12:00 只抢已指定的）。'
+      : `❌ 候选池生成未触发：${res.data?.message || '未知错误'}`)
+  } catch (e) {
+    await bot.sendMessage(chatId, `❌ 候选池生成失败: ${e.message}`)
+  }
+}
+
+// 放号指定抢单（PR #34）：/targets 与面板「指定名单」共用——查看当前指定名单
+async function quickReleaseTargets(bot, chatId) {
+  try {
+    const res = await monitorApi('GET', '/api/release/targets')
+    const d = res.data || {}
+    const targets = d.targets || []
+    const lines = targets.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${t.place || ''}${t.court || ''}`)
+    const poolText = d.pool
+      ? `候选池：${d.pool.count} 个`
+      : '候选池：尚未生成（发 /pool 生成）'
+    await bot.sendMessage(chatId,
+      `🎯 *放号指定名单（${d.month || ''}）*\n━━━━━━━━━━━━━━\n已指定 ${targets.length} 个${targets.length ? `：\n${lines.join('\n')}` : '（一个都没指定，12:00 不会自动抢）'}\n${poolText}`,
+      { parse_mode: 'Markdown' })
+  } catch (e) {
+    await bot.sendMessage(chatId, `❌ 获取指定名单失败: ${e.message}`)
+  }
+}
+
 // ========================
 // Commands
 // ========================
@@ -578,6 +608,10 @@ function registerHandlers(bot) {
         { text: '📚 预约记录', callback_data: 'quick_booked' }
       ],
       [
+        { text: '放号抢场', callback_data: 'quick_release_pool' },
+        { text: '指定名单', callback_data: 'quick_release_targets' }
+      ],
+      [
         { text: '⏸️ 暂停监控', callback_data: 'quick_pause' },
         { text: '▶️ 恢复监控', callback_data: 'quick_resume' }
       ],
@@ -593,6 +627,7 @@ function registerHandlers(bot) {
     keyboard: [
       [{ text: '📊 系统状态' }, { text: '📈 抢场统计' }],
       [{ text: '📅 预约日程' }, { text: '📚 预约记录' }],
+      [{ text: '放号抢场' }, { text: '指定名单' }],
       [{ text: '⏸️ 暂停监控' }, { text: '▶️ 恢复监控' }],
       [{ text: '⏱️ 连续≥3h' }, { text: '⏱️ 连续≥4h' }]
     ],
@@ -622,12 +657,14 @@ function registerHandlers(bot) {
     '📈 抢场统计': quickStats,
     '📅 预约日程': quickSchedule,
     '📚 预约记录': quickBooked,
+    '放号抢场': quickReleasePool,
+    '指定名单': quickReleaseTargets,
     '⏸️ 暂停监控': quickPause,
     '▶️ 恢复监控': quickResume,
     '⏱️ 连续≥3h': (bot, chatId) => showMinPlacePicker(bot, chatId, 3),
     '⏱️ 连续≥4h': (bot, chatId) => showMinPlacePicker(bot, chatId, 4)
   }
-  bot.onText(/^(📊 系统状态|📈 抢场统计|📅 预约日程|📚 预约记录|⏸️ 暂停监控|▶️ 恢复监控|⏱️ 连续≥3h|⏱️ 连续≥4h)$/, async (msg) => {
+  bot.onText(/^(📊 系统状态|📈 抢场统计|📅 预约日程|📚 预约记录|放号抢场|指定名单|⏸️ 暂停监控|▶️ 恢复监控|⏱️ 连续≥3h|⏱️ 连续≥4h)$/, async (msg) => {
     if (!isAdmin(msg)) return
     await trayActions[msg.text]?.(bot, msg.chat.id)
   })
@@ -640,34 +677,15 @@ function registerHandlers(bot) {
   })
 
   // 放号指定抢单（PR #34）：/pool 生成并推送候选池（带 🎯 指定按钮）；/targets 查看当前指定名单
+  // 与控制面板「放号抢场」/「指定名单」共用同一函数（PR #35）
   bot.onText(/\/pool/, async (msg) => {
     if (!isAdmin(msg)) return
-    try {
-      const res = await monitorApi('POST', '/api/release/pool', {})
-      await bot.sendMessage(msg.chat.id, res.data?.success
-        ? '🎯 正在生成放号候选池，完成后会推送带 🎯 按钮的消息，点选你要抢的场次（12:00 只抢已指定的）。'
-        : `❌ 候选池生成未触发：${res.data?.message || '未知错误'}`)
-    } catch (e) {
-      await bot.sendMessage(msg.chat.id, `❌ 候选池生成失败: ${e.message}`)
-    }
+    await quickReleasePool(bot, msg.chat.id)
   })
 
   bot.onText(/\/targets/, async (msg) => {
     if (!isAdmin(msg)) return
-    try {
-      const res = await monitorApi('GET', '/api/release/targets')
-      const d = res.data || {}
-      const targets = d.targets || []
-      const lines = targets.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${t.place || ''}${t.court || ''}`)
-      const poolText = d.pool
-        ? `候选池：${d.pool.count} 个`
-        : '候选池：尚未生成（发 /pool 生成）'
-      await bot.sendMessage(msg.chat.id,
-        `🎯 *放号指定名单（${d.month || ''}）*\n━━━━━━━━━━━━━━\n已指定 ${targets.length} 个${targets.length ? `：\n${lines.join('\n')}` : '（一个都没指定，12:00 不会自动抢）'}\n${poolText}`,
-        { parse_mode: 'Markdown' })
-    } catch (e) {
-      await bot.sendMessage(msg.chat.id, `❌ 获取指定名单失败: ${e.message}`)
-    }
+    await quickReleaseTargets(bot, msg.chat.id)
   })
   
   bot.onText(/\/pause/, async (msg) => {
@@ -1094,7 +1112,19 @@ function registerHandlers(bot) {
       await quickSchedule(bot, chatId)
       return
     }
-  
+
+    if (data === 'quick_release_pool') {
+      await bot.answerCallbackQuery(query.id, { text: '🎯 正在生成候选池' })
+      await quickReleasePool(bot, chatId)
+      return
+    }
+
+    if (data === 'quick_release_targets') {
+      await bot.answerCallbackQuery(query.id, { text: '🎯 加载中' })
+      await quickReleaseTargets(bot, chatId)
+      return
+    }
+
     if (data === 'quick_min3' || data === 'quick_min4') {
       const min = data === 'quick_min3' ? 3 : 4
       await bot.answerCallbackQuery(query.id, { text: `⏱️ 连续 ≥${min}h` })
