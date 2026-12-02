@@ -19,8 +19,9 @@
  *   DELETE /api/booked/:uid
  *   GET  /status               -> { busy, activeCount, currentTasks, parkedCount, parkedSession, batchRunning }
  */
-// 日志时间戳前缀（PR #30）：必须最先装——pm2 文件日志每行带 [YYYY-MM-DD HH:mm:ss JST]
-require('@tennis-bot/utils/log-timestamp').installLogTimestamps()
+// 日志时间戳前缀（PR #30，PR #31 瘦身为 [MM.DD HH:mm:ss]）：必须最先装——pm2 文件日志每行带
+const { installLogTimestamps, formatDurationShort } = require('@tennis-bot/utils/log-timestamp')
+installLogTimestamps()
 require('@tennis-bot/config/loadEnv')()
 const http = require('http')
 const { loadPlatform } = require('@tennis-bot/platform')
@@ -266,15 +267,15 @@ async function handlePrepare(body) {
   try {
     const result = await adapter.prepare(platformConfig, slot)
     if (!result.success) {
-      // 放号日里程碑（PR #30）：预热结果统一打点，方式/耗时在 booking 侧才知道
-      console.log(`[放号日节点] 预热结果 失败：${result.message || '未知'} 耗时 ${((Date.now() - prepStartedAt) / 1000).toFixed(1)}s`)
+      // 放号日里程碑（PR #30 打点，PR #31 短句）：预热结果统一打点，方式/耗时在 booking 侧才知道
+      console.log(`[放号] 预热 失败 ${result.message || '未知'} ${formatDurationShort(Date.now() - prepStartedAt)}`)
       return result
     }
     parkSession(result)
-    console.log(`[放号日节点] 预热结果 成功 方式=${result.httpSession ? 'HTTP' : '浏览器'} 耗时 ${((Date.now() - prepStartedAt) / 1000).toFixed(1)}s`)
+    console.log(`[放号] 预热 成功 ${result.httpSession ? 'HTTP' : '浏览器'} ${formatDurationShort(Date.now() - prepStartedAt)}`)
     return { success: true, message: result.timeUrl ? '预热完成，单会话已常驻时间选择页' : '预热完成，单会话已常驻 Home', loginVerified: result.loginVerified ?? null, preparedAt: result.preparedAt, timeUrl: result.timeUrl || null, parkedTarget: result.parkedTarget || null }
   } catch (e) {
-    console.log(`[放号日节点] 预热结果 失败：${e.message} 耗时 ${((Date.now() - prepStartedAt) / 1000).toFixed(1)}s`)
+    console.log(`[放号] 预热 失败 ${e.message} ${formatDurationShort(Date.now() - prepStartedAt)}`)
     return { success: false, message: e.message }
   } finally {
     preparing = false

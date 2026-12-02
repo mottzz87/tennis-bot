@@ -8,7 +8,7 @@
  *
  * 不执行扫描、不执行预约、不管理预约数据
  */
-// 日志时间戳前缀（PR #30）：必须最先装——pm2 文件日志每行带 [YYYY-MM-DD HH:mm:ss JST]
+// 日志时间戳前缀（PR #30，PR #31 瘦身为 [MM.DD HH:mm:ss]）：必须最先装——pm2 文件日志每行带
 require('@tennis-bot/utils/log-timestamp').installLogTimestamps()
 require('@tennis-bot/config/loadEnv')()
 const http = require('http')
