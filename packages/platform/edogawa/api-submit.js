@@ -240,21 +240,31 @@ function buildPayloads(harvest, opts = {}) {
     else if (radioHit) purposeCodeByItem.set(m[1], String(radioHit.value))
   }
 
+  const agree = harvest.agreement
+  let agreeEmitted = false
   const entries = []
   for (const [k, v] of harvest.entries) {
     // BootstrapVue 内部镜像字段（__BVID__*）不是提交字段，剔除
     if (k.startsWith('__BVID__')) continue
+    // 同意条款：必须与真实浏览器提交的顺序一致——checkbox 的值在前、
+    // 隐藏域的 false 在后。ASP.NET 标量绑定取同名字段的第一个值；若把
+    // true 追加到 payload 末尾，排在前面的 false 会被读成「未同意」，
+    // Validate 直接业务拒绝（2026-12-02 首次真实实测 E-203-000044）。
+    // 所以在该字段第一次出现的位置就地写入 checkbox 的值，后续同名
+    // 条目（隐藏域副本）原样保留；收割里只有隐藏域一份时就原地改成 true。
+    if (k === agree.name) {
+      if (!agreeEmitted) { entries.push([k, agree.value]); agreeEmitted = true }
+      else entries.push([k, v])
+      continue
+    }
     if (/\.Reservation\.Number$/.test(k)) { entries.push([k, people]); continue }
     if (/\.ObjectContents\[1\]\.Content$/.test(k)) { entries.push([k, eventName]); continue }
     const sp = k.match(/Items\[(\d+)\]\.Reservation\.SelectedPurposes$/)
     if (sp && purposeCodeByItem.has(sp[1])) { entries.push([k, purposeCodeByItem.get(sp[1])]); continue }
     entries.push([k, v])
   }
-  // 同意条款：未勾选时补提交 checkbox 的值（已勾选时 entries 里已有）
-  const agree = harvest.agreement
-  if (!entries.some(([k, v]) => k === agree.name && v === agree.value)) {
-    entries.push([agree.name, agree.value])
-  }
+  // 收割条目里完全没有该字段（未勾选且无隐藏域副本）时，补一份 checkbox 的值
+  if (!agreeEmitted) entries.push([agree.name, agree.value])
 
   const validate = new URLSearchParams()
   for (const [k, v] of entries) validate.append(k, v)
