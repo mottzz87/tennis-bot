@@ -30,7 +30,7 @@ const { parseSlotDayKey, parseSlotStartDateTimeSafe, slotToken, isReleaseWindow,
 const ConfigManager = require('@tennis-bot/config')
 const { reconcileBookedSlots } = require('./sync')
 const { createConfigReloader } = require('./config-reload')
-const { preparedExpireAt } = require('./park-policy')
+const { createParkedSessionManager } = require('./parked-session')
 const fs = require('fs')
 const path = require('path')
 
@@ -102,15 +102,15 @@ const activeTasks = new Map() // key -> { platform, slot, startedAt }
 const MAX_CONCURRENT = Number(process.env.BOOKING_MAX_CONCURRENT) > 0 ? Number(process.env.BOOKING_MAX_CONCURRENT) : 3
 const RETRYABLE_BOOKING_MESSAGE = /timeout|timed out|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up|net::ERR|navigation failed|50[0-9]/i
 
-// 放号窗口预热会话（单会话：仅放号日 11:45 由 monitor 创建，抢场取走后由抢场路径
-// 负责关闭；未被取走时在「抢场截止 + 5 分钟」销毁，兜底下限 30 分钟；
-// 日常不保留登录会话，扫描仍走游客流程）
+// 放号窗口预热会话（单会话：仅放号日 11:45 由 monitor 创建；PR #32 起批次
+// 借用不销毁，保留保活到过期上限「抢场截止 + 5 分钟」供后续批次复用，兜底
+// 下限 30 分钟；日常不保留登录会话，扫描仍走游客流程）
 // 单点登录限制：同一账号只能有一个会话，多浏览器会互相顶掉，所以只常驻一个。
-let parkedSession = null // { browser, context, page, homeUrl, deadlineMs, loginVerified, preparedAt, keepAliveTimer, expireTimer }
+// 生命周期（park/借用/收尾/过期顺延）见 ./parked-session；硬销毁上限的计算
+// 见 ./park-policy（preparedExpireAt：截止 + 5 分钟与 30 分钟兜底取较晚者）
 let preparing = false // 正在 prepare（防重复并发）
-const PREPARED_KEEPALIVE_MS = 3 * 60 * 1000 // 每 3 分钟刷新一次 Home，保持会话新鲜
-// 硬销毁上限见 ./park-policy（preparedExpireAt：截止 + 5 分钟与 30 分钟兜底取较晚者）
 let batchRunning = false // 批量顺序抢进行中（防重复调用）
+const parkStore = createParkedSessionManager({ isBatchRunning: () => batchRunning })
 
 // ===== 官网预约同步（江户川，只读）=====
 // 用户直接在官网订的场次不经过 bot，服务器没有记录（守卫看不到、提醒不发）。
@@ -132,7 +132,7 @@ function inSyncReleaseBlock(platformConfig) {
 
 async function runBookingSync(trigger) {
   if (syncRunning) return { success: false, message: '同步进行中' }
-  if (activeCount > 0 || batchRunning || parkedSession || preparing) {
+  if (activeCount > 0 || batchRunning || parkStore.current() || preparing) {
     const message = '预约/预热占用中，本轮跳过'
     console.log(`[booking-sync] ${message}（trigger=${trigger}）`)
     return { success: false, message }
@@ -176,40 +176,9 @@ async function runBookingSync(trigger) {
   }
 }
 
-function parkSession(session) {
-  const entry = { ...session }
-  // 保活：刷新当前停放页（时间选择页优先，无时间页时为 Home），保持会话新鲜
-  entry.keepAliveTimer = setInterval(() => {
-    entry.page?.reload({ waitUntil: 'domcontentloaded' })
-      .then(() => console.log(`[booking-service] 预热会话保活：刷新 ${entry.timeUrl ? '时间选择页' : 'Home'}`))
-      .catch(e => console.log('[booking-service] 预热会话保活失败:', e.message))
-  }, PREPARED_KEEPALIVE_MS)
-  // 硬销毁上限必须晚于抢场循环截止（deadlineMs = OPEN_AT+30 分）：计算见
-  // ./park-policy 的 preparedExpireAt。抢场开始时 takeParkedSession 会清掉
-  // 本定时器，循环结束后由抢场路径关浏览器。
-  const expireAt = preparedExpireAt(entry)
-  entry.expireTimer = setTimeout(() => {
-    console.log('[booking-service] 预热会话过期，关闭')
-    closeParkedSession()
-  }, Math.max(expireAt - Date.now(), 0))
-  parkedSession = entry
-  console.log(`[booking-service] 预热单会话已常驻 ${entry.timeUrl ? `时间选择页（${entry.parkedTarget?.place} ${entry.parkedTarget?.date}）` : 'Home'}（保活 3 分钟，${new Date(expireAt).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false })} JST 过期）`)
-}
-
-// 取走预热会话（抢场时调用；取走后不再保活/过期，浏览器由抢场路径负责关闭）
-function takeParkedSession() {
-  const s = parkedSession
-  if (!s) return null
-  clearInterval(s.keepAliveTimer)
-  clearTimeout(s.expireTimer)
-  parkedSession = null
-  return s
-}
-
-function closeParkedSession() {
-  const s = takeParkedSession()
-  if (s) s.browser?.close().catch(() => {})
-}
+// 预热会话的常驻/借用/收尾/过期销毁已抽到 ./parked-session（parkStore），
+// 本文件只做接线：prepare 成功 → parkStore.park；批量抢 → borrow +
+// settleAfterBatch；/status 与同步守卫读 parkStore.current()。
 
 // ========================
 // Helpers
@@ -241,15 +210,19 @@ function json(res, data, status = 200) {
 
 // 放号窗口预热（ADDITIVE）：单会话先登录 + 常驻首个目标的时间选择页
 // （无目标或时间页不可达时退回常驻 Home）。
-// 幂等：已有预热会话时直接返回；正在 prepare 时返回 Duplicate。
+// 幂等：已有未过期预热会话时直接返回它（复用，不重新登录——单点登录，
+// 重登会顶掉待命中的会话）；已过期由 parkStore 先销毁再照常新建；
+// 正在 prepare 时返回 Duplicate。
 // 仅放号日 11:45 由 monitor 调用一次；日常不调用。
 async function handlePrepare(body) {
   const { platform: platformName, slot } = body
   if (!platformName) {
     return { success: false, message: '缺少参数 platform' }
   }
-  if (parkedSession) {
-    return { success: true, message: '预热会话已存在', loginVerified: parkedSession.loginVerified ?? null, preparedAt: parkedSession.preparedAt, timeUrl: parkedSession.timeUrl || null, parkedTarget: parkedSession.parkedTarget || null }
+  const existing = parkStore.reuseCandidate()
+  if (existing) {
+    console.log('[放号] 预热 复用既有会话（未重新登录）')
+    return { success: true, message: '预热会话已存在（复用）', loginVerified: existing.loginVerified ?? null, preparedAt: existing.preparedAt, timeUrl: existing.timeUrl || null, parkedTarget: existing.parkedTarget || null }
   }
   if (preparing) {
     return { success: false, message: 'Duplicate' }
@@ -271,7 +244,7 @@ async function handlePrepare(body) {
       console.log(`[放号] 预热 失败 ${result.message || '未知'} ${formatDurationShort(Date.now() - prepStartedAt)}`)
       return result
     }
-    parkSession(result)
+    parkStore.park(result)
     console.log(`[放号] 预热 成功 ${result.httpSession ? 'HTTP' : '浏览器'} ${formatDurationShort(Date.now() - prepStartedAt)}`)
     return { success: true, message: result.timeUrl ? '预热完成，单会话已常驻时间选择页' : '预热完成，单会话已常驻 Home', loginVerified: result.loginVerified ?? null, preparedAt: result.preparedAt, timeUrl: result.timeUrl || null, parkedTarget: result.parkedTarget || null }
   } catch (e) {
@@ -387,27 +360,32 @@ async function handleBookBatch(body) {
   if (!adapter || typeof adapter.bookPrepared !== 'function') {
     return { success: false, message: `平台 ${platformName} 不支持批量预热抢场` }
   }
-  const parked = takeParkedSession()
+  // PR #32：借用常驻会话（不销毁）：批次结束在 finally 里 settle——保留
+  // 保活供下一波复用，或按过期/已销毁分支收尾（见 ./parked-session）
+  const parked = parkStore.borrow()
   if (!parked) {
     return { success: false, message: '预热会话不存在', noParkedSession: true }
   }
-  const platformConfig = config.getMergedConfig(platformName)
-  if (platformConfig.enabled === false) {
-    await parked.browser?.close().catch(() => {})
-    return { success: false, message: `平台 ${platformName} 未启用` }
+  if (parked.batchesServed > 0) {
+    console.log('[放号] 开抢 复用预热会话（未重新登录）')
   }
-
-  // 放号窗口内临时改用 RELEASE_REMINDER 里的操作停顿（与单时段路径相同）
-  const rr = platformConfig.RELEASE_REMINDER
-  if (isReleaseWindow(rr)) {
-    if (rr.HUMAN_DELAY_MIN != null) platformConfig.HUMAN_DELAY_MIN = Number(rr.HUMAN_DELAY_MIN)
-    if (rr.HUMAN_DELAY_MAX != null) platformConfig.HUMAN_DELAY_MAX = Number(rr.HUMAN_DELAY_MAX)
-    if (rr.HUMAN_INPUT_EXTRA_MS != null) platformConfig.HUMAN_INPUT_EXTRA_MS = Number(rr.HUMAN_INPUT_EXTRA_MS)
-    console.log(`[booking-service] 放号窗口内 ${platformName}，操作停顿临时改为 ${platformConfig.HUMAN_DELAY_MIN}/${platformConfig.HUMAN_DELAY_MAX}ms`)
-  }
-
-  batchRunning = true
   try {
+    const platformConfig = config.getMergedConfig(platformName)
+    if (platformConfig.enabled === false) {
+      parkStore.destroyCurrent()
+      return { success: false, message: `平台 ${platformName} 未启用` }
+    }
+
+    // 放号窗口内临时改用 RELEASE_REMINDER 里的操作停顿（与单时段路径相同）
+    const rr = platformConfig.RELEASE_REMINDER
+    if (isReleaseWindow(rr)) {
+      if (rr.HUMAN_DELAY_MIN != null) platformConfig.HUMAN_DELAY_MIN = Number(rr.HUMAN_DELAY_MIN)
+      if (rr.HUMAN_DELAY_MAX != null) platformConfig.HUMAN_DELAY_MAX = Number(rr.HUMAN_DELAY_MAX)
+      if (rr.HUMAN_INPUT_EXTRA_MS != null) platformConfig.HUMAN_INPUT_EXTRA_MS = Number(rr.HUMAN_INPUT_EXTRA_MS)
+      console.log(`[booking-service] 放号窗口内 ${platformName}，操作停顿临时改为 ${platformConfig.HUMAN_DELAY_MIN}/${platformConfig.HUMAN_DELAY_MAX}ms`)
+    }
+
+    batchRunning = true
     const result = await adapter.bookPrepared(parked, slots, platformConfig)
     // 逐个记录成功的预约（与单时段路径相同的存储格式）
     const bookedSlots = await storage.getBookedSlots()
@@ -444,6 +422,9 @@ async function handleBookBatch(body) {
     return { success: false, message: e.message, results: slots.map(slot => ({ slot, success: false, message: e.message })) }
   } finally {
     batchRunning = false
+    // 批次结束收尾（成功/失败/异常都走）：会话保留续命 / 过期销毁 /
+    // 已被回退路径销毁时只清登记（见 ./parked-session settleAfterBatch）
+    parkStore.settleAfterBatch(parked)
   }
 }
 
@@ -459,11 +440,12 @@ const server = http.createServer(async (req, res) => {
 
     // GET /status
     if (req.method === 'GET' && pathname === '/status') {
+      const ps = parkStore.current()
       return json(res, {
         busy: activeCount > 0 || batchRunning, activeCount,
         currentTasks: [...activeTasks.values()].map(t => ({ platform: t.platform, place: t.slot?.place, date: t.slot?.date, time: t.slot?.time })),
-        parkedCount: parkedSession ? 1 : 0,
-        parkedSession: parkedSession ? { loginVerified: parkedSession.loginVerified ?? null, preparedAt: parkedSession.preparedAt, timeUrl: parkedSession.timeUrl || null, parkedTarget: parkedSession.parkedTarget || null } : null,
+        parkedCount: ps ? 1 : 0,
+        parkedSession: ps ? { loginVerified: ps.loginVerified ?? null, preparedAt: ps.preparedAt, timeUrl: ps.timeUrl || null, parkedTarget: ps.parkedTarget || null, expireAt: ps.expireAt, batchesServed: ps.batchesServed } : null,
         batchRunning,
         lastSync
       })
