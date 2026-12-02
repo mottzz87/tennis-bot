@@ -1006,7 +1006,7 @@ const BATCH_SLOTS_PER_APPLICATION = 1
  *   - API 链直接吃 httpSession.req（与 createReq 同形状）；
  *   - 「常驻时间页」退化为只取址：用 HTTP 把首个目标的时间页地址先
  *     拿到（timeUrl/parkedTarget 语义与浏览器形态一致，第一批可直用）；
- *   - 停靠保活由 booking-service 的 parkSession 驱动：它对 entry.page
+ *   - 停靠保活由 booking-service 的 parked-session 管理器驱动：它对 entry.page
  *     调 reload()、对 entry.browser 调 close()。这里给两个薄垫片——
  *     page.reload → session.keepAlive()（轻量 GET Home，掉线自动重登）、
  *     browser.close → session.close()。垫片 page 绝不会被当作真实页面
@@ -1306,6 +1306,7 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
   let page = isHttp ? null : prepared.page
   let req = isHttp ? prepared.httpSession.req : createReq(prepared.context, adapter._baseUrl)
   let extraBrowser = null // HTTP 形态下中途拉起的浏览器，整轮结束时关闭
+  let usedBrowserFallback = false // 本轮是否发生过 HTTP→浏览器切换（切换后原 HTTP 会话已被单点登录顶掉）
   const ensurePage = async () => {
     if (page) return { page, req }
     console.log('[edogawa] HTTP 会话：本批需要 UI 回退，临时拉起浏览器并登录')
@@ -1315,6 +1316,7 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
       const p = await context.newPage()
       await loginFirst(p, adapter._baseUrl)
       extraBrowser = browser
+      usedBrowserFallback = true
       page = p
       req = createReq(context, adapter._baseUrl)
       return { page, req }
@@ -1382,9 +1384,10 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
       if (!doneUids.has(s.uid)) results.push({ slot: s, success: false, message: `顺序抢异常：${e.message}` })
     }
   } finally {
-    // 会话只在整轮抢完（或异常/截止）后销毁：约完一个不销毁，有未约目标就继续约
-    if (extraBrowser) await extraBrowser.close().catch(() => {})
-    await prepared.browser?.close().catch(() => {})
+    // 整轮收尾（PR #32）：默认不销毁停靠会话——teardownPreparedRun 把它
+    // 还原到可复用状态，booking-service 继续保活到过期上限供下一波复用；
+    // 仅浏览器回退切换路径按旧逻辑销毁并置 sessionDead。
+    await teardownPreparedRun(prepared, { usedBrowserFallback, extraBrowser, page, homeUrl })
     // 恢复预热时设定的停顿区间，避免影响之后的常规预约
     if (prepared.pauseRange) {
       setHumanPauseRange(prepared.pauseRange.min, prepared.pauseRange.max, prepared.pauseRange.extra)
@@ -1396,7 +1399,30 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
   return {
     success: okCount > 0,
     results,
-    message: `单会话顺序抢：成功 ${okCount}/${slots.length} 个`
+    message: `单会话顺序抢：成功 ${okCount}/${slots.length} 个`,
+    sessionReusable: !usedBrowserFallback
+  }
+}
+
+/**
+ * 预热抢场整轮收尾（PR #32 抽出便于单测）：决定停靠会话的去留。
+ *   - 发生过 HTTP→浏览器切换（usedBrowserFallback）：单点登录下浏览器
+ *     登录已顶掉原 HTTP 会话，按旧逻辑收尾——关掉中途拉起的浏览器与原
+ *     会话，并置 prepared.sessionDead，booking-service 只清登记，下一波
+ *     必须重新预热。
+ *   - 其余情况（纯 HTTP / 纯浏览器跑完，含异常结束）：不关原会话。浏览
+ *     器形态把页面停回 Home 待命（批次间状态不串扰，下一波借用时干净）；
+ *     HTTP 形态 page 为 null，会话只有 cookie/req，无状态残留。
+ */
+async function teardownPreparedRun(prepared, { usedBrowserFallback, extraBrowser, page, homeUrl }) {
+  if (extraBrowser) await extraBrowser.close().catch(() => {})
+  if (usedBrowserFallback) {
+    await prepared.browser?.close().catch(() => {})
+    prepared.sessionDead = true
+    return
+  }
+  if (page && homeUrl) {
+    await page.goto(homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
   }
 }
 
@@ -1657,6 +1683,7 @@ module.exports = {
   prepareSession,
   prepareHttpSession,
   bookBatchesWithPreparedSession,
+  teardownPreparedRun,
   bookOneBatch,
   groupSlotsIntoBatches,
   BATCH_SLOTS_PER_APPLICATION,
