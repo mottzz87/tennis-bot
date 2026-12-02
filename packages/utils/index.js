@@ -445,6 +445,40 @@ function evaluateGrabGuard(candidate, blocks, opts = {}) {
   return { allow: true, reason: 'extension', block: adjacent[0] }
 }
 
+// 放号目标与已有预订的跨场地重叠过滤（纯函数，用户口径 2026-12-02）：
+//   targets: 放号候选（空位对象，用 parseSlotDayKey 取日、parseTimeRangeMinutes 取时段、place 为场地全名）
+//   blocks: 已有预订时间块 [{ dayKey, start, end, venue }]（分钟数；含官网同步进来的预订）
+// 判定：
+//   - 候选与某条预订同日、时间重叠（start < 对方 end 且 对方 start < end）、且场地不同
+//     → 剔除。跨场地另行申请会被官网按「同一時間帯で予約可能な数量を超えているため」
+//     拒绝（2026-12-02 模拟实测：谷河内 F面已约，再抢スポーツランド同时间段被拒），
+//     锁定这种目标只是白占开抢名额。
+//   - 同场地重叠 → 保留：用户同时间订两面是「同一场地、一次申请选两面」的合法用法。
+//   - 相邻（一方 end == 另一方 start）不算重叠 → 保留。
+//   - blocks 不是数组（含取数失败时调用方传 null）→ 全部保留（fail-safe，不清空清单）。
+//   - 候选日期/时段解析不了、或场地为空 → 保留（fail-safe）。
+// 返回 { kept, dropped: [{ target, hit }] }，hit 为命中的首条冲突预订块。
+function filterCrossVenueOverlaps(targets, blocks) {
+  const list = (Array.isArray(blocks) ? blocks : [])
+    .filter(b => b && b.dayKey && Number.isFinite(b.start) && Number.isFinite(b.end) && b.end > b.start)
+  const kept = []
+  const dropped = []
+  for (const t of Array.isArray(targets) ? targets : []) {
+    const dk = t ? parseSlotDayKey(t) : null
+    const range = t ? parseTimeRangeMinutes(t.time) : null
+    const venue = String(t?.place || '').trim()
+    let hit = null
+    if (dk && range && venue) {
+      hit = list.find(b => b.dayKey === dk
+        && String(b.venue || '').trim() !== venue
+        && range.start < b.end && b.start < range.end) || null
+    }
+    if (hit) dropped.push({ target: t, hit })
+    else kept.push(t)
+  }
+  return { kept, dropped }
+}
+
 // 扫描结果「暴跌」判定（monitor 防残缺扫描误推用）：
 // 基线（上一轮空位数）达到 minBaseline 后，本轮结果不足基线一半 → 可疑。
 // 站点 504/超时等会让一轮扫描只拿到残缺结果（极端时 0 个），若照常更新 diff 基线，
@@ -511,6 +545,7 @@ module.exports = {
   rainVerdictForWindow,
   parseTimeRangeMinutes,
   evaluateGrabGuard,
+  filterCrossVenueOverlaps,
   isSuspiciousScanDrop,
   isPersistentPushEnabled,
   isSlotBooked,

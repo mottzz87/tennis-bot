@@ -43,7 +43,7 @@ const {
   jstDateKey, jstParts, parseHHMM, normalizeReleaseReminder,
   isReleaseWindow, matchReleaseReminderMoment,
   parseTimeSafe, normalizeTimeRange, delayedGrabWaitMs, rainVerdictForWindow,
-  parseTimeRangeMinutes, evaluateGrabGuard, isSuspiciousScanDrop, isPersistentPushEnabled,
+  parseTimeRangeMinutes, evaluateGrabGuard, filterCrossVenueOverlaps, isSuspiciousScanDrop, isPersistentPushEnabled,
   isSlotBooked
 } = require('@tennis-bot/utils')
 const { fetchBearDayBlocks } = require('./tennisbear')
@@ -704,6 +704,50 @@ async function fetchBookedDayBlocks(dayKey) {
   return blocks.sort((a, b) => a.start - b.start)
 }
 
+// 指定多天的「bot 预约」时间块（放号目标重叠过滤用）：一次拉全量预订记录
+// （含官网同步进来的 origin: 'site-sync'——放号路径要查的正是这个全集），
+// 只保留 dayKeys 命中的天，块上带 dayKey。任何失败都抛错，调用方按 fail-safe 处理。
+async function fetchBookedBlocksForDays(dayKeys) {
+  const wanted = new Set(dayKeys || [])
+  if (wanted.size === 0) return []
+  const json = await httpGetJson(`${BOOKING_HOST}/api/booked`)
+  if (!json || !Array.isArray(json.slots)) throw new Error('预订记录接口返回异常')
+  const blocks = []
+  for (const rec of json.slots) {
+    const dayKey = parseSlotDayKey(rec)
+    if (!dayKey || !wanted.has(dayKey)) continue
+    const range = parseTimeRangeMinutes(rec.time)
+    if (!range) continue
+    blocks.push({ dayKey, start: range.start, end: range.end, venue: rec.place || '', source: 'booked' })
+  }
+  return blocks.sort((a, b) => (a.dayKey < b.dayKey ? -1 : a.dayKey > b.dayKey ? 1 : a.start - b.start))
+}
+
+// 放号目标锁定后的一层过滤：剔除与已有预订「同日、时间重叠、场地不同」的候选
+// （判定口径见 utils.filterCrossVenueOverlaps：跨场地另行申请必被官网拒；
+// 同场地重叠是用户一次申请选两面的合法用法，保留）。
+// 取预订失败 → 全部保留、只记日志（fail-safe：宁可开抢时被官网拒，
+// 也不能因为查不到就把放号清单清空）。
+async function applyReleaseBookedOverlapFilter(name, targets) {
+  if (!Array.isArray(targets) || targets.length === 0) return targets
+  const dayKeys = [...new Set(targets.map(t => parseSlotDayKey(t)).filter(Boolean))]
+  let blocks
+  try {
+    blocks = await fetchBookedBlocksForDays(dayKeys)
+  } catch (e) {
+    console.log(`[放号抢] ${name} 已有预订拉取失败，跳过跨场地重叠过滤（保留全部 ${targets.length} 个目标）: ${e.message}`)
+    return targets
+  }
+  const { kept, dropped } = filterCrossVenueOverlaps(targets, blocks)
+  for (const { target, hit } of dropped) {
+    console.log(`[放号抢] ${name} 剔除跨场地重叠目标 ${target.dateDisplay || target.date} ${target.time} ${target.place}（与已有预订 ${hit.venue} ${fmtMinutes(hit.start)}-${fmtMinutes(hit.end)} 重叠）`)
+  }
+  if (dropped.length > 0) {
+    console.log(`[放号抢] ${name} 跨场地重叠过滤：剔除 ${dropped.length} 个，保留 ${kept.length} 个`)
+  }
+  return kept
+}
+
 // 全部预订记录的 uid+ucode 集合（持续推送的已预订校验用）。任何失败都抛错，
 // 调用方按「查不到就不推」处理（见 checkPersistentPush）。
 async function fetchBookedSlotKeys() {
@@ -1205,7 +1249,8 @@ async function runReleaseTargetScan(name) {
     const slots = await adapter.fetchSlots(platformConfig, { releaseMonth })
     const enriched = enrichSlots(slots, name, platformConfig)
     const filtered = core.filterSlotsByConfig(enriched, platformConfig)
-    const targets = selectReleaseTargets(filtered, releaseMonth)
+    let targets = selectReleaseTargets(filtered, releaseMonth)
+    targets = await applyReleaseBookedOverlapFilter(name, targets)
     // 注意：不碰 lastSet/currentSlotMap，不干扰定时扫描的 diff/推送状态
     releaseTargets.set(name, { dayKey: jstDateKey(Date.now()), targets })
     releaseScannedDay.set(name, jstDateKey(Date.now()))
@@ -1287,6 +1332,7 @@ async function runReleaseGrab(name) {
     if (!targets) {
       const slots = [...currentSlotMap.values()].filter(s => s.platform === name)
       targets = selectReleaseTargets(slots, releaseMonth)
+      targets = await applyReleaseBookedOverlapFilter(name, targets)
       console.log(`[放号抢] ${name} 无当日定向扫描结果，用当前空位回退，共 ${targets.length} 个`)
     }
     // 跳过已自动预约成功的（重入/重启后防重复下单）
