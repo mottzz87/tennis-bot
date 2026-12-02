@@ -119,7 +119,7 @@ const parkStore = createParkedSessionManager({ isBatchRunning: () => batchRunnin
 // 放号日 11:00–12:20（保护预热单会话）。抓取失败整轮跳过，不动本地数据。
 const SYNC_INTERVAL_MS = (Number(process.env.BOOKING_SYNC_INTERVAL_MINUTES) > 0 ? Number(process.env.BOOKING_SYNC_INTERVAL_MINUTES) : 30) * 60 * 1000
 let syncRunning = false
-let lastSync = null // { at, trigger, ok, added, removed, message }
+let lastSync = null // { at, trigger, ok, added, removed, backfilled, message }
 
 function inSyncReleaseBlock(platformConfig) {
   const r = normalizeReleaseReminder(platformConfig?.RELEASE_REMINDER)
@@ -151,11 +151,11 @@ async function runBookingSync(trigger) {
   try {
     const siteRecords = await adapter.fetchReservationRecords(platformConfig)
     const locals = await storage.getBookedSlots()
-    const { added, removed, next, suspectEmpty } = reconcileBookedSlots(locals, siteRecords, jstDateKey())
+    const { added, removed, next, suspectEmpty, backfilled } = reconcileBookedSlots(locals, siteRecords, jstDateKey())
     if (suspectEmpty) {
       console.log('[booking-sync] 警告：官网列表为空但本地有未来记录，拒绝删除（疑似页面异常）')
     }
-    if (added.length || removed.length) {
+    if (added.length || removed.length || backfilled.length) {
       const livePath = path.join(DATA_DIR, 'bookedSlots.json')
       if (fs.existsSync(livePath)) {
         fs.copyFileSync(livePath, path.join(DATA_DIR, `bookedSlots.json.bak-sync-${Date.now()}`))
@@ -164,9 +164,10 @@ async function runBookingSync(trigger) {
     }
     for (const r of added) console.log(`[booking-sync] 新增 ${r.place} ${r.court} ${r.date} ${r.time}（官网同步）`)
     for (const r of removed) console.log(`[booking-sync] 删除 ${r.place} ${r.court} ${r.date} ${r.time}（官网已无此预约）`)
-    lastSync = { at: Date.now(), trigger, ok: true, added: added.length, removed: removed.length }
-    console.log(`[booking-sync] 完成（trigger=${trigger}）：官网 ${siteRecords.length} 条，新增 ${added.length}，删除 ${removed.length}`)
-    return { success: true, siteCount: siteRecords.length, added: added.map(r => r.uid), removed: removed.map(r => r.uid), suspectEmpty }
+    for (const r of backfilled) console.log(`[booking-sync] 回填金额 ${r.place} ${r.court} ${r.date} ${r.time}（totalFee ${r.totalFee}）`)
+    lastSync = { at: Date.now(), trigger, ok: true, added: added.length, removed: removed.length, backfilled: backfilled.length }
+    console.log(`[booking-sync] 完成（trigger=${trigger}）：官网 ${siteRecords.length} 条，新增 ${added.length}，删除 ${removed.length}，回填 ${backfilled.length}`)
+    return { success: true, siteCount: siteRecords.length, added: added.map(r => r.uid), removed: removed.map(r => r.uid), backfilled: backfilled.map(r => r.uid), suspectEmpty }
   } catch (e) {
     lastSync = { at: Date.now(), trigger, ok: false, message: e.message }
     console.log(`[booking-sync] 失败（trigger=${trigger}），本地数据未动：`, e.message)
