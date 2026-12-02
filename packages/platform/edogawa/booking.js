@@ -1,10 +1,13 @@
 /**
- * Edogawa 预约执行（Playwright）
+ * Edogawa 预约执行
  *
- * 复用 flow.js 的 HTTP 导航（context.request 与浏览器共享 cookie）：
+ * 日常路径 bookSlot（2026-12-02 起 API 优先）：游客 HTTP 导航拿时间页 →
+ * 同一 cookie jar 上 HTTP 登录 → postTimeNext → submitViaApi；技术失败
+ * 回退下面的浏览器流程（行为与原实现一致）：
  *  Home → … → SearchCondition → 勾选该时段全部 some cells → Next → 合并时间页
  *    （跨面拼接如 "IF" 会一次勾选 I面+F面 的 some cells，合并页含多个 Place）
  *    → 按拼接序列逐小时勾选目标时段 → 次へ進む → (登录) → 申请明细 → 申込 → 确认弹窗 はい
+ * 放号路径（prepareSession / bookBatchesWithPreparedSession）见文件后半。
  */
 const { chromium } = require('playwright')
 const { humanType, humanPause, humanPauseAfterInput, setHumanPauseRange, captureFailureEvidence, jstParts, parseHHMM } = require('@tennis-bot/utils')
@@ -22,7 +25,7 @@ const {
   daysToEndOfNextMonth
 } = require('./flow')
 const { submitViaApi, postTimeNext } = require('./api-submit')
-const { loginViaHttp } = require('./http-login')
+const { loginViaHttp, createHttpClient, performLogin } = require('./http-login')
 
 // 当天放号时刻（JST，毫秒时间戳），来自 RELEASE_REMINDER.OPEN_AT（默认 12:00）
 // 注意：parseHHMM 返回 [h, mi] 数组（或 null），不是 { h, m }。
@@ -621,14 +624,207 @@ function parseYen(text) {
   return Number(m[1].replace(/,/g, ''))
 }
 
+// 去掉 HTML 标签取纯文本（费用 HTML 解析用；与 extractFee 的 DOM 文本口径一致）
+function stripHtmlTags(s) {
+  return String(s || '').replace(/<[^>]*>/g, '')
+}
+
 /**
- * 执行预约
+ * extractFee 的 HTML 字符串版（纯函数，可单测）：规则与 extractFee 完全
+ * 一致——合计取 .total-fee 容器内 .fee 的文本；设施/照明分别汇总
+ * dl.dl-item.mr-2（跳过 .narrow 重复行）中 dt 含「施設使用料」/
+ * 「備品使用料」的 dd 金额；任一缺失为 null，三项全缺失返回 null。
+ * 用于 API 直提成功后经 req GET 完成页 HTML 抓费用（无浏览器页面时）。
+ */
+function parseFeeFromHtml(html) {
+  try {
+    const text = String(html || '')
+    if (!text) return null
+    let total = null
+    const tfIdx = text.indexOf('total-fee')
+    if (tfIdx >= 0) {
+      const seg = text.slice(tfIdx, tfIdx + 600)
+      const m = seg.match(/class="[^"]*\bfee\b[^"]*"[^>]*>([\s\S]*?)<\//)
+      if (m) total = parseYen(stripHtmlTags(m[1]))
+    }
+    const sums = { facility: 0, lighting: 0 }
+    const dlRe = /<dl\b[^>]*class="([^"]*)"[^>]*>([\s\S]*?)<\/dl>/g
+    let dm
+    while ((dm = dlRe.exec(text)) !== null) {
+      const classes = dm[1].split(/\s+/)
+      if (!classes.includes('dl-item') || !classes.includes('mr-2')) continue
+      if (classes.includes('narrow')) continue
+      const dtM = dm[2].match(/<dt[^>]*>([\s\S]*?)<\/dt>/)
+      const ddM = dm[2].match(/<dd[^>]*>([\s\S]*?)<\/dd>/)
+      if (!dtM || !ddM) continue
+      const label = stripHtmlTags(dtM[1])
+      const n = parseInt(stripHtmlTags(ddM[1]).replace(/[^\d]/g, ''), 10)
+      if (Number.isNaN(n)) continue
+      if (label.includes('施設使用料')) sums.facility += n
+      if (label.includes('備品使用料')) sums.lighting += n
+    }
+    const fee = {
+      facility: sums.facility || null,
+      lighting: sums.lighting || null,
+      total: total ?? null
+    }
+    if (fee.facility == null && fee.lighting == null && fee.total == null) return null
+    return fee
+  } catch {
+    return null
+  }
+}
+
+// 经 req GET 完成页 HTML 并解析费用；取不到/解析不出返回 null（不阻断预约，
+// 后续官网预约同步会从预约列表对账——与放号 API 形态抓不到费用时一致）。
+async function fetchFeeFromCompleteUrl(req, completeUrl) {
+  try {
+    if (!req || !completeUrl) return null
+    let path = String(completeUrl)
+    if (/^https?:\/\//i.test(path)) {
+      try {
+        const u = new URL(path)
+        path = u.pathname + u.search
+      } catch { return null }
+    }
+    const res = await req(path)
+    if (typeof res.status === 'function' && res.status() >= 400) return null
+    return parseFeeFromHtml(await res.text())
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 日常预订共用导航（游客态，req 任意来源）：navigateToMonth → 定位目标
+ * 日期所在周期 → SearchCondition 拉月视图 → 找目标 some cells（跨面拼接
+ * 时段同时勾选多个面，一个 Next 打开合并时间页）→ SelectDays/Next →
+ * 时间页路径（/user/... 形式）。确定性失败（设施不可用 / 日期在窗口外 /
+ * 无空位 / Next 被拒）返回 { ok:false, message }，文案与原 bookSlot 逐字
+ * 一致；网络等异常直接抛给调用方按技术失败处理。
+ */
+async function resolveDailyTimeUrl(req, slotData, scanDays, startOffset) {
+  const nav = await navigateToMonth(req, [slotData.place], scanDays, startOffset)
+  if (!nav) return { ok: false, message: `导航失败，设施 ${slotData.place} 不可用或站点变动` }
+  const { formFields, token3, periods } = nav
+  const dateKey = String(slotData.date || '').slice(0, 10)
+  const period = periods.find(p => p.startDate <= dateKey && dateKey <= p.endDate)
+  if (!period) {
+    return { ok: false, message: `未找到 ${slotData.place} ${dateKey} 的空位（目标日期在扫描窗口外）` }
+  }
+  const { startDate, displayTerm } = period
+  const month = await queryMonth(req, formFields, token3, startDate, displayTerm)
+  let someCells = findSomeCells(month, slotData)
+  if (someCells.length === 0) {
+    const legacy = findSomeCell(month, slotData)
+    if (!legacy) {
+      return { ok: false, message: `未找到 ${slotData.place} ${dateKey} 的空位（可能已被预约）` }
+    }
+    someCells = [legacy]
+  }
+  if (someCells.length > 10) someCells = someCells.slice(0, 10)
+  const fd4 = buildNextPayload(month, someCells, formFields, token3, startDate, displayTerm)
+  const res = await req('/user/AvailabilityCheckApplySelectDays/Next', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: fd4.toString()
+  })
+  const nextBody = await res.text()
+  if (!nextBody.includes('Result')) {
+    return { ok: false, message: `Next 异常响应: ${nextBody.slice(0, 120)}` }
+  }
+  const nextInfo = JSON.parse(JSON.parse(nextBody))
+  if (nextInfo.Result !== 'Ok') {
+    return { ok: false, message: `Next 失败: ${JSON.stringify(nextInfo.Information)}` }
+  }
+  const timePath = nextInfo.Information?.MessageId || ''
+  if (!timePath) return { ok: false, message: '未获得时间页地址' }
+  return { ok: true, timeUrl: timePath.startsWith('.') ? '/user/' + timePath.slice(2) : timePath }
+}
+
+/**
+ * 日常预订 API 路径（2026-12-02，用户拍板日常预订也切 API）：游客导航 →
+ * 同一 cookie jar 上 HTTP 登录 → postTimeNext → submitViaApi。
+ * 导航与登录共用一个 jar 是刻意的：SelectDays 的选择状态绑在 session
+ * cookie 上，与浏览器流程「同 context 里 Next 后才登录」的会话演进完全
+ * 等价（登录只往 jar 里加认证 cookie，不换 session）；若先用 loginViaHttp
+ * 另起 jar 再拿游客 jar 的 timeUrl，选择状态大概率丢失。
+ * 登录用完即弃：client/jar 只是本函数的局部变量，返回后即被回收，
+ * 不建任何常驻会话；日常扫描仍走游客流程，不经过这里。
+ * 返回三态（不抛异常）：
+ *   { outcome:'final', result }   —— 已有定论（成功 / 导航确定性失败 /
+ *                                    官网业务拒绝），result 与 bookSlot
+ *                                    既有返回形状一致；
+ *   { outcome:'technical', reason } —— 技术失败，调用方回退浏览器流程。
+ * 业务拒绝的 result.message 不含 timeout/5xx/ECONN 等词，不会命中
+ * booking-service 预订池的 RETRYABLE_BOOKING_MESSAGE（业务失败不重试，
+ * 与现状语义一致）。
+ */
+async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, startOffset, deps = {}) {
+  const baseUrl = adapter._baseUrl
+  const createClient = deps.createHttpClient || createHttpClient
+  const doLogin = deps.performLogin || performLogin
+  const doResolve = deps.resolveDailyTimeUrl || resolveDailyTimeUrl
+  const doPostTimeNext = deps.postTimeNext || postTimeNext
+  const doSubmit = deps.submitViaApi || submitViaApi
+  const doFetchFee = deps.fetchFeeFromCompleteUrl || fetchFeeFromCompleteUrl
+  const client = createClient(baseUrl)
+  const req = client.req
+
+  // 1. 游客态导航拿时间页地址（确定性失败直接成定论，与原流程一致）
+  let nav
+  try {
+    nav = await doResolve(req, slotData, scanDays, startOffset)
+  } catch (e) {
+    return { outcome: 'technical', reason: `导航异常: ${e.message}` }
+  }
+  if (!nav.ok) return { outcome: 'final', result: { success: false, message: nav.message } }
+
+  // 2. 同一 jar 上 HTTP 登录（失败一律技术失败 → 回退浏览器，浏览器流程
+  //    自带 Next 后登录，能绕开 HTTP 登录自身的偶发问题）
+  const login = await doLogin(client, process.env.EDOGAWA_USER_ID, process.env.EDOGAWA_PASSWORD)
+  if (!login.ok) {
+    return { outcome: 'technical', reason: `HTTP 登录未成功（${login.stage}/${login.kind}: ${login.message}）` }
+  }
+
+  // 3. 时间页跳（任一 stage 失败都是技术失败 → 回退浏览器重走全流程）
+  const hop = await doPostTimeNext({ req, timeUrl: nav.timeUrl, slot: slotData })
+  if (!hop.ok) {
+    return { outcome: 'technical', reason: `API 时间页跳未成功（${hop.stage}: ${hop.message}）` }
+  }
+
+  // 4. 详情页直提：成功成定论；Next 阶段业务拒绝成定论（不回退，与
+  //    放号路径 PR #23 同一规则）；其余（harvest/Validate/技术性 Next）
+  //    回退浏览器——失败时未产生提交，浏览器流程从头走不会重复预订
+  //    （若 Next 实际已成功但结果不明，时段已被本单占住，浏览器流程会
+  //    在选格阶段以「已被预约」收场，不会双订；与 bookOneBatch 的既有
+  //    口径一致，最终由官网预约同步对账）。
+  const api = await doSubmit({ req, html: hop.html, platformConfig })
+  if (api.ok) {
+    const fee = api.completeUrl ? await doFetchFee(req, api.completeUrl) : null
+    console.log(`[edogawa] 日常预订 API 全链成功: ${slotData.place} ${slotData.date} ${slotData.time}`, fee ? `费用 ${fee.total ?? '-'}円` : '')
+    return {
+      outcome: 'final',
+      result: { success: true, message: `已提交预约: ${slotData.place} ${slotData.date} ${slotData.time}`, fee }
+    }
+  }
+  if (api.kind === 'business') {
+    console.log(`[edogawa] 日常预订 API 直提被官网业务拒绝，不回退浏览器（${slotData.place} ${slotData.date} ${slotData.time}）: ${api.message}`)
+    return { outcome: 'final', result: { success: false, message: `官网业务拒绝: ${api.message}` } }
+  }
+  return { outcome: 'technical', reason: `API 直提未成功（${api.stage}: ${api.message}）` }
+}
+
+/**
+ * 执行预约（日常路径）：API 优先，技术失败回退浏览器流程。
  * @param {EdogawaAdapter} adapter - 平台适配器（提供 _baseUrl）
  * @param {Object} slotData - { place, court, date, start, end, time, ... }
  * @param {Object} platformConfig - 平台配置（SCAN_DAYS / BOOK_*）
- * @returns {Promise<{success: boolean, message: string}>}
+ * @returns {Promise<{success: boolean, message: string, fee?: Object|null}>}
+ *   返回形状与原浏览器流程一致，booking-service 预订池的重试语义
+ *   （网络类 message 才重试、业务失败不重试）不变。
  */
-async function bookSlot(adapter, slotData, platformConfig) {
+async function bookSlot(adapter, slotData, platformConfig, deps = {}) {
   const baseUrl = adapter._baseUrl
   if (!baseUrl) return { success: false, message: 'EDOGAWA_BASE_URL 未配置' }
   if (!process.env.EDOGAWA_USER_ID || !process.env.EDOGAWA_PASSWORD) {
@@ -641,6 +837,26 @@ async function bookSlot(adapter, slotData, platformConfig) {
     scanDays = daysToEndOfNextMonth(addDaysJst(todayJst(), startOffset))
   }
 
+  const viaApi = deps.bookSlotViaApi || bookSlotViaApi
+  const viaBrowser = deps.bookSlotViaBrowser || bookSlotViaBrowser
+  let apiOutcome = null
+  try {
+    apiOutcome = await viaApi(adapter, slotData, platformConfig, scanDays, startOffset)
+  } catch (e) {
+    apiOutcome = { outcome: 'technical', reason: `API 路径异常: ${e.message}` }
+  }
+  if (apiOutcome && apiOutcome.outcome === 'final') return apiOutcome.result
+  console.log(`[edogawa] 日常预订 API 路径未成功（${apiOutcome ? apiOutcome.reason : '未知原因'}），回退浏览器流程`)
+  return viaBrowser(adapter, slotData, platformConfig, scanDays, startOffset)
+}
+
+/**
+ * 日常预订浏览器流程（原 bookSlot 实现，行为不变）：开浏览器 → 导航 →
+ * 打开时间页勾选 → 次へ進む →（登录）→ 填表 → 提交。
+ * 导航段与 API 路径共用 resolveDailyTimeUrl（同一 req 语义，文案一致）。
+ */
+async function bookSlotViaBrowser(adapter, slotData, platformConfig, scanDays, startOffset) {
+  const baseUrl = adapter._baseUrl
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] })
   const label = `edogawa-${slotData.place}-${slotData.date}-${slotData.time || ''}`
   let page = null
@@ -649,53 +865,16 @@ async function bookSlot(adapter, slotData, platformConfig) {
     const req = createReq(context, baseUrl)
     page = await context.newPage()
 
-    // 1. 导航到 SelectDays 页，拿到各期窗口
-    const nav = await navigateToMonth(req, [slotData.place], scanDays, startOffset)
-    if (!nav) return { success: false, message: `导航失败，设施 ${slotData.place} 不可用或站点变动` }
-    const { formFields, token3, periods } = nav
+    // 1. 导航到时间页（与 API 路径共用同一导航实现）
+    const navRes = await resolveDailyTimeUrl(req, slotData, scanDays, startOffset)
+    if (!navRes.ok) return { success: false, message: navRes.message }
+    const timeUrl = navRes.timeUrl
 
-    // 2. 定位目标日期所在周期，紧接 SearchCondition 拉取该期月视图，再找 some cells
-    //    （跨面拼接时段需要同时勾选多个面，一个 Next 打开合并时间页）
-    const dateKey = String(slotData.date || '').slice(0, 10)
-    const period = periods.find(p => p.startDate <= dateKey && dateKey <= p.endDate)
-    if (!period) {
-      return { success: false, message: `未找到 ${slotData.place} ${dateKey} 的空位（目标日期在扫描窗口外）` }
-    }
-    const { startDate, displayTerm } = period
-    const month = await queryMonth(req, formFields, token3, startDate, displayTerm)
-    let someCells = findSomeCells(month, slotData)
-    if (someCells.length === 0) {
-      const legacy = findSomeCell(month, slotData)
-      if (!legacy) {
-        return { success: false, message: `未找到 ${slotData.place} ${dateKey} 的空位（可能已被预约）` }
-      }
-      someCells = [legacy]
-    }
-    if (someCells.length > 10) someCells = someCells.slice(0, 10)
-
-    // 3. 多点 Next → 时间页地址
-    const fd4 = buildNextPayload(month, someCells, formFields, token3, startDate, displayTerm)
-    let res = await req('/user/AvailabilityCheckApplySelectDays/Next', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: fd4.toString()
-    })
-    const nextBody = await res.text()
-    if (!nextBody.includes('Result')) {
-      return { success: false, message: `Next 异常响应: ${nextBody.slice(0, 120)}` }
-    }
-    const nextInfo = JSON.parse(JSON.parse(nextBody))
-    if (nextInfo.Result !== 'Ok') {
-      return { success: false, message: `Next 失败: ${JSON.stringify(nextInfo.Information)}` }
-    }
-    const timeUrl = nextInfo.Information?.MessageId || ''
-    if (!timeUrl) return { success: false, message: '未获得时间页地址' }
-
-    // 4. 打开时间页
-    await page.goto(baseUrl + (timeUrl.startsWith('.') ? '/user/' + timeUrl.slice(2) : timeUrl), { waitUntil: 'networkidle' })
+    // 2. 打开时间页
+    await page.goto(baseUrl + timeUrl, { waitUntil: 'networkidle' })
     await page.waitForTimeout(1000)
 
-    // 5. 勾选目标时段
+    // 3. 勾选目标时段
     const sel = await selectTimeCells(page, slotData)
     const missingSegs = mergeSegments(sel.missing.map(m => ({ letter: m.letter, from: m.hour, to: m.hour + 100 })))
     const remainSegs = mergeSegments(sel.selectedCells)
@@ -714,17 +893,17 @@ async function bookSlot(adapter, slotData, platformConfig) {
     }
     console.log(`[edogawa] 勾选 ${sel.selected} 个时段: ${sel.log.join('; ')}`)
 
-    // 6. 次へ進む → 若需登录则登录
+    // 4. 次へ進む → 若需登录则登录
     await clickNext(page)
     if (page.url().includes('Login')) {
       await handleLogin(page)
     }
 
-    // 7. 申请明细
+    // 5. 申请明细
     await fillApplyDetail(page, platformConfig)
     const fee = await extractFee(page)
 
-    // 8. 提交（含确认弹窗）
+    // 6. 提交（含确认弹窗）
     const result = await submitApply(page)
     if (!result.ok) {
       await captureFailureEvidence(page, label)
@@ -1398,6 +1577,11 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
 
 module.exports = {
   bookSlot,
+  bookSlotViaApi,
+  bookSlotViaBrowser,
+  resolveDailyTimeUrl,
+  parseFeeFromHtml,
+  fetchFeeFromCompleteUrl,
   prepareSession,
   prepareHttpSession,
   bookBatchesWithPreparedSession,
