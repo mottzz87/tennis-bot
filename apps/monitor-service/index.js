@@ -23,6 +23,13 @@
  *   POST /api/push/toggle-batch  { id }（翻转一批空位的持续推送开关，推送消息上一键按钮用）
  *   GET  /api/persistent         当前持续推送登记
  *   GET  /api/delayed-auto-book  当前延迟自动预约观望登记（发现空位先观望，还在才抢）
+ *   GET  /api/release/targets        放号指定名单 + 候选池状态（PR #34）
+ *   POST /api/release/targets        { slot } 添加一条指定
+ *   POST /api/release/targets/toggle { id }（ucode 或 slotToken，Telegram 🎯 按钮转发）
+ *   POST /api/release/targets/clear  清空指定名单（移入存档）
+ *   DELETE /api/release/targets/:ucode 移除一条指定（移入存档）
+ *   GET  /api/release/targets/archive[?month=YYYY-MM] 移出存档
+ *   POST /api/release/pool           { platform?, push? } 手动生成候选池并推送
  *
  * 自身不执行任何 Playwright 预约操作
  * 不处理 Telegram 用户交互（由 telegram-bot 处理）
@@ -53,6 +60,10 @@ const {
 const { createTransitionTracker, formatDurationShort } = require('@tennis-bot/utils/log-timestamp')
 const { fetchBearDayBlocks } = require('./tennisbear')
 const { notifyBookingConfigReload } = require('./booking-notify')
+const {
+  ReleaseTargetStore, buildCandidatePool, sortDesignatedTargets, resolveDesignatedGrabList,
+  RESULT_BOOKED, RESULT_FAILED, RESULT_REVIEW_DROPPED
+} = require('./release-targets')
 
 const DATA_DIR = process.env.MONITOR_DATA_DIR || path.resolve(__dirname, '../../data')
 const PORT = process.env.MONITOR_PORT || 3000
@@ -61,6 +72,10 @@ const BOOKING_HOST = process.env.BOOKING_HOST || 'http://localhost:4000'
 const storage = new FileStorage(DATA_DIR)
 const config = new ConfigManager(DATA_DIR)
 config.load()
+
+// 放号指定抢单（PR #34）：指定名单 + 候选池 + 移出存档，存 DATA_DIR 下的
+// release-targets.json / release-targets-archive.json，重启不丢
+const releaseTargetStore = new ReleaseTargetStore({ dir: DATA_DIR })
 
 // ========================
 // Telegram Bot（仅发送，不 polling）
@@ -1129,11 +1144,16 @@ async function triggerReleaseReminder(name, rr) {
   const chatId = getPlatformChatId(name)
   const openAt = rr?.OPEN_AT ? `${rr.OPEN_AT} 正式开放` : '即将开放'
   if (b && chatId) {
+    // 指定抢单（PR #34）：尚未指定时在提醒里明说 12:00 不会自动抢
+    const designatedCount = releaseTargetStore.list(getReleaseMonthPrefix()).filter(t => (t.platform || name) === name).length
+    const designatedWarn = designatedCount === 0
+      ? `\n⚠️ 尚未指定目标，12:00 不会自动抢。请在候选池消息里点 🎯 指定（或发 /pool 重新推送池子）。`
+      : ''
     try {
       await b.sendMessage(
         chatId,
         `⏰ *放号提醒*\n━━━━━━━━━━━━━━\n${openAt}：新时段已放出，但按钮/输入框暂时还不能提交。\n` +
-        `下面先推周末/祝日空位，到点再点预约。`,
+        `下面先推周末/祝日空位，到点再点预约。${designatedWarn}`,
         { parse_mode: 'Markdown' }
       )
       releaseMilestone(name, '提醒 已发')
@@ -1143,7 +1163,7 @@ async function triggerReleaseReminder(name, rr) {
   }
   // 不再顺带触发全量扫描：2026-11-12 的 11:40 提醒排队了一次 8 分钟的全量
   // 扫描，正好把定向扫描堵到 12:07。提醒的目的（推周末/祝日空位）已由定向
-  // 扫描的 🎯 锁定消息覆盖；且定向扫描未成功时全量扫描同样要等扫描器空闲，
+  // 扫描的 🎯 候选池消息覆盖；且定向扫描未成功时全量扫描同样要等扫描器空闲，
   // 帮不上忙。提醒文本本身不变。
 }
 
@@ -1164,7 +1184,9 @@ function checkReleaseReminders() {
 // ========================
 // 放号日定向扫描 + 自动抢（RELEASE_REMINDER，未配置 = 不启用）
 // 时间线（JST）：每月 11 号放出下月时段（仅可见、不可提交）；放号日（DAY）11:00
-// 定向扫描放号月锁定目标；12:00（OPEN_AT）对锁定目标自动开抢。
+// 定向扫描放号月锁定目标；12:00（OPEN_AT）自动开抢。
+// 开抢名单（PR #34 起）：只抢用户事先指定的场次（指定抢单，见 release-targets.js），
+// 指定为空 → 不开抢；定向扫描的自动挑选只作候选池展示参考与预热停靠首目标。
 // 目标：放号月内周末/祝日优先、其次平日 19 点；每天最多两个时段（autoPickTargets：
 // 连续 3–4 小时档优先（如 17–21、8–12），否则两个 2 小时段按 19:00 开始、最早上午、
 // 最晚依次取）；单会话顺序抢（每批 1 个，一次申请只约一个）、失败记日志继续下一批；
@@ -1182,6 +1204,8 @@ const releaseFullScanDay = new Map() // platform -> dayKey（当日「定向扫�
 const releaseGrabbedDay = new Map() // platform -> dayKey（当日已开抢）
 const releaseTargets = new Map() // platform -> { dayKey, targets, at }（at = 锁定时刻，全量扫描刷基线判定用）
 const releasePrepared = new Map() // platform -> { dayKey, count }（当日预热完成数；count>0 才提前开抢）
+const releaseArchivedDay = new Map() // platform -> dayKey（当日开抢窗口结束归档已执行）
+const releaseGrabOutcomes = new Map() // platform -> Map(ucode -> 开抢结果标签)（窗口结束归档时逐条标注用）
 
 // 放号日里程碑日志（PR #30 打点，PR #31 瘦身）：统一标签 [放号] + 短句
 // （节点名 + 关键键值），回溯时 grep 一个标签就能拉出放号日完整时间线
@@ -1296,6 +1320,101 @@ function selectReleaseTargets(slots, releaseMonth) {
   return sortReleaseTargets(kept)
 }
 
+// ========================
+// 放号指定抢单（PR #34，用户 2026-12-03 拍板）：开抢只抢事先指定的场次，
+// 指定为空 → 不开抢。自动挑选（selectReleaseTargets）退为候选池展示参考（⭐）。
+// 指定入口：Telegram 池子消息的 🎯 按钮（回调经 telegram-bot 转发
+// POST /api/release/targets/toggle）+ monitor HTTP 接口（主会话替用户录入）。
+// 移除一律入档（release-targets-archive.json），窗口结束自动归档带开抢结果。
+// ========================
+
+// 候选池构建 + 落盘（定向扫描与手动生成共用）：返回 { pool, picked }
+function buildAndStoreReleasePool(name, filtered, releaseMonth) {
+  const pool = buildCandidatePool(filtered, releaseMonth)
+  releaseTargetStore.setPool(releaseMonth, pool)
+  const picked = selectReleaseTargets(filtered, releaseMonth)
+  return { pool, picked }
+}
+
+// 候选池 Telegram 推送：头消息（规则+计数）→ 按日分组的 🎯 切换按钮 → 汇总（已指定 N 个 + 清空按钮）
+async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
+  const b = getBotForPlatform(name)
+  const chatId = getPlatformChatId(name)
+  if (!b || !chatId) return
+  const pickedUcodes = new Set((picked || []).map(d => d.ucode))
+  const designated = releaseTargetStore.list(releaseMonth)
+  const designatedUcodes = new Set(designated.map(d => d.ucode))
+  const weCount = pool.filter(d => isWeekendOrHoliday(d)).length
+  try {
+    await b.sendMessage(
+      chatId,
+      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池共 ${pool.length} 个空位（周末/祝日 ${weCount} 个，平日 19 点档 ${pool.length - weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n⭐ = 按自动规则会选的（仅供参考）。当前已指定 ${designated.length} 个。`,
+      { parse_mode: 'Markdown' }
+    )
+  } catch (e) { console.log(`[放号指定] ${name} 池子头消息发送失败:`, e.message) }
+  // 按日分组：一天一条消息，按钮 2 个一行；已指定带 ✓，自动挑选参考带 ⭐
+  const byDay = new Map()
+  for (const d of pool) {
+    const dk = parseSlotDayKey(d) || d.date
+    if (!byDay.has(dk)) byDay.set(dk, [])
+    byDay.get(dk).push(d)
+  }
+  for (const dk of [...byDay.keys()].sort()) {
+    const daySlots = byDay.get(dk).slice().sort((a, c) => {
+      const ka = `${a.start || a.time || ''} ${a.place || ''} ${a.court || ''}`
+      const kc = `${c.start || c.time || ''} ${c.place || ''} ${c.court || ''}`
+      return ka < kc ? -1 : ka > kc ? 1 : 0
+    })
+    const rows = []
+    for (let i = 0; i < daySlots.length; i += 2) {
+      rows.push(daySlots.slice(i, i + 2).map(d => ({
+        text: `${designatedUcodes.has(d.ucode) ? '🎯✓' : '🎯'} ${placeShort(d.place)}${d.court || ''} ${d.time || ''}${pickedUcodes.has(d.ucode) ? ' ⭐' : ''}`,
+        callback_data: `rtg_${slotToken(d.ucode)}`
+      })))
+    }
+    try {
+      await b.sendMessage(chatId, `📅 ${daySlots[0].dateDisplay || dk}（${daySlots.length} 个）`, {
+        reply_markup: { inline_keyboard: rows }
+      })
+    } catch (e) { console.log(`[放号指定] ${name} 池子日消息发送失败（${dk}）:`, e.message) }
+  }
+  try {
+    await b.sendMessage(
+      chatId,
+      `🎯 已指定 ${designated.length} 个 — 12:00 只抢这些（开抢窗口结束后名单自动归档）`,
+      { reply_markup: { inline_keyboard: [[{ text: '🗑️ 清空指定', callback_data: 'rtg_clear' }]] } }
+    )
+  } catch (e) { console.log(`[放号指定] ${name} 池子汇总消息发送失败:`, e.message) }
+}
+
+// 手动生成候选池（POST /api/release/pool、Telegram /pool 用）：独立扫一遍放号月，
+// 不碰 lastSet/currentSlotMap、不设 releaseScannedDay，与放号日定向扫描互不干扰，
+// 因此放号日前一两天就能先生成池子从容指定。push=false 时只落盘不发消息（接口实测用）。
+async function generateReleasePool(name, { push = true } = {}) {
+  const st = runtime[name]
+  const platformConfig = config.getPlatform(name)
+  if (!st || platformConfig.enabled === false) return { success: false, message: '平台不存在或未启用' }
+  if (st.scanning || st.releaseScanning) return { success: false, message: '扫描进行中，请稍后再试' }
+  const adapter = loadPlatform(name)
+  if (!adapter) return { success: false, message: '平台适配器不可用' }
+  const releaseMonth = getReleaseMonthPrefix()
+  st.releaseScanning = true
+  try {
+    const slots = await adapter.fetchSlots(platformConfig, { releaseMonth })
+    const enriched = enrichSlots(slots, name, platformConfig)
+    const filtered = core.filterSlotsByConfig(enriched, platformConfig)
+    const { pool, picked } = buildAndStoreReleasePool(name, filtered, releaseMonth)
+    console.log(`[放号指定] ${name} 候选池已生成（${releaseMonth}）：${pool.length} 个候选，自动挑选参考 ${picked.length} 个`)
+    if (push) await pushReleasePoolMessages(name, releaseMonth, pool, picked)
+    return { success: true, month: releaseMonth, poolCount: pool.length, pickedCount: picked.length }
+  } catch (e) {
+    console.log(`[放号指定] ${name} 候选池生成失败:`, e.message)
+    return { success: false, message: e.message }
+  } finally {
+    st.releaseScanning = false
+  }
+}
+
 async function runReleaseTargetScan(name) {
   const st = runtime[name]
   const platformConfig = config.getPlatform(name)
@@ -1321,20 +1440,11 @@ async function runReleaseTargetScan(name) {
     // 注意：不碰 lastSet/currentSlotMap，不干扰定时扫描的 diff/推送状态
     releaseTargets.set(name, { dayKey: jstDateKey(Date.now()), targets, at: Date.now() })
     releaseScannedDay.set(name, jstDateKey(Date.now()))
-    const weCount = targets.filter(d => isWeekendOrHoliday(d)).length
-    const dayCount = new Set(targets.map(d => parseSlotDayKey(d))).size
-    const b = getBotForPlatform(name)
-    const chatId = getPlatformChatId(name)
-    if (b && chatId) {
-      try {
-        await b.sendMessage(
-          chatId,
-          `🎯 *放号目标已锁定*\n━━━━━━━━━━━━━━\n${releaseMonth} 共 ${dayCount} 天 ${targets.length} 个目标（周末/祝日 ${weCount} 个，平日 19 点档 ${targets.length - weCount} 个；每天最多 2 个），12:00 到点自动开抢。`,
-          { parse_mode: 'Markdown' }
-        )
-      } catch (e) { console.log(`[放号抢] ${name} 锁定消息发送失败:`, e.message) }
-    }
-    console.log(`[放号抢] ${name} 定向扫描锁定 ${targets.length} 个目标（${releaseMonth}）`)
+    // 指定抢单（PR #34）：定向扫描后同步刷新候选池并推送指定入口；
+    // 上面的自动挑选结果只作池子里的 ⭐ 参考与预热停靠首目标，不再直接开抢。
+    const { pool } = buildAndStoreReleasePool(name, filtered, releaseMonth)
+    await pushReleasePoolMessages(name, releaseMonth, pool, targets)
+    console.log(`[放号抢] ${name} 定向扫描锁定 ${targets.length} 个目标（${releaseMonth}，候选池 ${pool.length} 个）`)
     releaseMilestone(name, `定向扫描 成功 锁定${targets.length} ${formatDurationShort(Date.now() - scanStartedAt)}`)
     return true
   } catch (e) {
@@ -1399,23 +1509,65 @@ async function runReleaseGrab(name) {
   let grabStartedAt = Date.now()
   try {
     const releaseMonth = getReleaseMonthPrefix()
-    const stored = releaseTargets.get(name)
-    let targets = stored && stored.dayKey === dayKey ? stored.targets : null
-    if (!targets) {
-      const slots = [...currentSlotMap.values()].filter(s => s.platform === name)
-      targets = selectReleaseTargets(slots, releaseMonth)
-      targets = await applyReleaseBookedOverlapFilter(name, targets)
-      console.log(`[放号抢] ${name} 无当日定向扫描结果，用当前空位回退，共 ${targets.length} 个`)
-    }
-    // 跳过已自动预约成功的（重入/重启后防重复下单）
-    targets = targets.filter(d => !autoBookedUIDs.has(d.uid))
     const b = getBotForPlatform(name)
     const chatId = getPlatformChatId(name)
+    // 指定抢单（PR #34）：开抢名单只来自指定名单（按日期/时间/场馆排序），
+    // 自动挑选不再兜底——指定为空 → 不开抢，只发一条说明。
+    const outcomes = new Map()
+    releaseGrabOutcomes.set(name, outcomes)
+    const designated = sortDesignatedTargets(
+      releaseTargetStore.list(releaseMonth).filter(t => (t.platform || name) === name)
+    )
+    if (designated.length === 0) {
+      releaseGrabbedDay.set(name, dayKey)
+      releaseMilestone(name, '开抢 跳过 无指定目标')
+      if (b && chatId) {
+        try { await b.sendMessage(chatId, `🎯 *放号开抢*\n━━━━━━━━━━━━━━\n未指定任何目标，本次不自动抢。`, { parse_mode: 'Markdown' }) } catch (e) { console.log(`[放号抢] ${name} 消息发送失败:`, e.message) }
+      }
+      return
+    }
+    // 与已有预订跨馆重叠：只逐条打日志提示、不剔除（手动指定优先，官网数量上限自然把关）
+    try {
+      const dayKeys = [...new Set(designated.map(t => parseSlotDayKey(t)).filter(Boolean))]
+      const blocks = await fetchBookedBlocksForDays(dayKeys)
+      const { dropped: overlapHits } = filterCrossVenueOverlaps(designated, blocks)
+      for (const { target, hit } of overlapHits) {
+        console.log(`[放号抢] ${name} 指定目标与已有预订跨馆重叠（按指定开抢，官网可能拒）：${target.dateDisplay || target.date} ${target.time} ${target.place}（已有 ${hit.venue} ${fmtMinutes(hit.start)}-${fmtMinutes(hit.end)}）`)
+      }
+    } catch (e) {
+      console.log(`[放号抢] ${name} 已有预订拉取失败，跳过指定目标重叠提示: ${e.message}`)
+    }
+    // 用当天 11:00 定向扫描的最新候选池复核：不在池子里的指定条目剔除（逐条记日志，归档标 被 11:00 复核剔除）
+    let targets = designated
+    let reviewDropped = []
+    const poolRec = releaseTargetStore.getPool(releaseMonth)
+    if (poolRec && Array.isArray(poolRec.slots) && poolRec.slots.length > 0) {
+      const resolved = resolveDesignatedGrabList(designated, poolRec.slots)
+      targets = resolved.kept
+      reviewDropped = resolved.dropped
+      for (const t of reviewDropped) {
+        outcomes.set(t.ucode, RESULT_REVIEW_DROPPED)
+        console.log(`[放号抢] ${name} 指定目标已不在最新候选池，剔除：${milestoneSlotLabel(t)}`)
+      }
+      if (reviewDropped.length > 0) {
+        console.log(`[放号抢] ${name} 候选池复核：剔除 ${reviewDropped.length} 个，保留 ${targets.length} 个`)
+      }
+    } else {
+      console.log(`[放号抢] ${name} 无当日候选池可复核，按指定名单直接开抢（${targets.length} 个）`)
+    }
+    // 跳过已自动预约成功的（重入/重启后防重复下单）；这类在归档时标 已订成
+    targets = targets.filter(d => {
+      if (autoBookedUIDs.has(d.uid)) {
+        outcomes.set(d.ucode, RESULT_BOOKED)
+        return false
+      }
+      return true
+    })
     if (targets.length === 0) {
       releaseGrabbedDay.set(name, dayKey)
       releaseMilestone(name, '开抢 结束 目标0')
       if (b && chatId) {
-        try { await b.sendMessage(chatId, `🎯 *放号开抢*\n━━━━━━━━━━━━━━\n今日放号无可抢目标。`, { parse_mode: 'Markdown' }) } catch (e) { console.log(`[放号抢] ${name} 消息发送失败:`, e.message) }
+        try { await b.sendMessage(chatId, `🎯 *放号开抢*\n━━━━━━━━━━━━━━\n指定目标均已被剔除或已预约，本次无可抢目标。`, { parse_mode: 'Markdown' }) } catch (e) { console.log(`[放号抢] ${name} 消息发送失败:`, e.message) }
       }
       return
     }
@@ -1461,10 +1613,14 @@ async function runReleaseGrab(name) {
     releaseGrabbedDay.set(name, dayKey)
     const ok = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => r.success)
     const ng = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => !r.success)
+    // 开抢结果记入 outcomes，窗口结束归档时逐条标注（PR #34）
+    for (const { t } of ok) outcomes.set(t.ucode, RESULT_BOOKED)
+    for (const { t } of ng) outcomes.set(t.ucode, RESULT_FAILED)
     if (b && chatId) {
       const okText = ok.map(({ t, r }) => formatSlotText(r.fee?.total != null ? { ...t, totalFee: r.fee.total } : t, getPlatformConfig(t.place), { style: 'detail' })).join('\n\n')
       const ngText = ng.map(({ t, r }) => `${formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })}\n理由：${escapeMarkdown(String(r.message || '未知'))}`).join('\n\n')
-      const msg = `🎯 *放号开抢结果*\n━━━━━━━━━━━━━━\n✅ 成功 ${ok.length} 个\n${okText || '无'}${ng.length ? `\n\n❌ 失败 ${ng.length} 个\n${ngText}` : ''}`
+      const droppedText = reviewDropped.length ? `\n\n🗑️ 复核剔除 ${reviewDropped.length} 个（已不在最新候选池）：${reviewDropped.map(t => milestoneSlotLabel(t)).join('、')}` : ''
+      const msg = `🎯 *放号开抢结果*\n━━━━━━━━━━━━━━\n✅ 成功 ${ok.length} 个\n${okText || '无'}${ng.length ? `\n\n❌ 失败 ${ng.length} 个\n${ngText}` : ''}${droppedText}`
       try {
         for (const part of core.splitForTelegram(msg)) await b.sendMessage(chatId, part, { parse_mode: 'Markdown' })
       } catch (e) { console.log(`[放号抢] ${name} 结果消息发送失败:`, e.message) }
@@ -1535,9 +1691,23 @@ function checkReleaseFlow() {
     if (!norm) continue
     if (p.d !== norm.day) continue
     const platformConfig = config.getPlatform(name)
+    const openMin = getReleaseOpenAtMin(rr)
+    // 开抢窗口结束（OPEN_AT+30 分，即 12:30）：指定名单整批归档（逐条带开抢结果）并清空，
+    // 每天只执行一次；名单为空时无操作。与自动抢开关无关（关了自动抢也要归档防跨月误用）。
+    if (openMin != null && curMin >= openMin + 30 && releaseArchivedDay.get(name) !== dayKey) {
+      releaseArchivedDay.set(name, dayKey)
+      const outcomes = releaseGrabOutcomes.get(name)
+      const archived = releaseTargetStore.archiveWindowEnd(
+        getReleaseMonthPrefix(),
+        outcomes ? Object.fromEntries(outcomes) : {}
+      )
+      if (archived.length > 0) {
+        console.log(`[放号指定] ${name} 开抢窗口结束，指定名单归档 ${archived.length} 条并清空`)
+        releaseMilestone(name, `开抢窗口结束 指定名单归档${archived.length}`)
+      }
+    }
     if (platformConfig.RELEASE_AUTO_GRAB === false) continue
     const scanMin = getReleaseScanAtMin(rr)
-    const openMin = getReleaseOpenAtMin(rr)
     const prep = releasePrepared.get(name)
     const hasPrepared = prep && prep.dayKey === dayKey && prep.count > 0
     // 提前开抢：有预热会话时 OPEN_AT 前 1 分钟（11:59，30 秒轮询粒度下约提前 30–60 秒）
@@ -2409,6 +2579,88 @@ const server = http.createServer(async (req, res) => {
       const registered = registerRemainderSlots(body?.slots)
       if (registered === 0) return json(res, { success: false, message: '无可登记的 slot（缺 ucode）' }, 400)
       return json(res, { success: true, registered })
+    }
+
+    // ===== 放号指定抢单（PR #34）=====
+    // GET /api/release/targets — 当前放号月的指定名单 + 候选池状态
+    if (req.method === 'GET' && pathname === '/api/release/targets') {
+      const month = getReleaseMonthPrefix()
+      const pool = releaseTargetStore.getPool(month)
+      return json(res, {
+        success: true,
+        month,
+        targets: releaseTargetStore.list(month),
+        pool: pool ? { generatedAt: pool.generatedAt, count: (pool.slots || []).length } : null
+      })
+    }
+
+    // GET /api/release/targets/archive[?month=YYYY-MM] — 移出存档（按放号月分组）
+    if (req.method === 'GET' && pathname === '/api/release/targets/archive') {
+      const month = url.searchParams.get('month') || undefined
+      return json(res, { success: true, archive: releaseTargetStore.getArchive(month) })
+    }
+
+    // POST /api/release/targets body: { slot } — 添加一条指定（主会话替用户录入用）
+    if (req.method === 'POST' && pathname === '/api/release/targets') {
+      const body = await parseBody(req).catch(() => null)
+      const slot = body?.slot
+      if (!slot || !slot.ucode || !slot.date) {
+        return json(res, { success: false, message: '缺少 slot（需含 ucode/date）' }, 400)
+      }
+      const month = getReleaseMonthPrefix()
+      if (!String(slot.date).startsWith(month)) {
+        return json(res, { success: false, message: `该场次不属于当前放号月 ${month}` }, 400)
+      }
+      const result = releaseTargetStore.add(month, slot)
+      console.log(`[放号指定] 接口添加指定：${slot.date} ${slot.time || ''} ${slot.place || ''}${slot.court || ''}（added=${result.added}，共 ${result.count} 个）`)
+      return json(res, { success: true, added: result.added, count: result.count, targets: result.targets })
+    }
+
+    // POST /api/release/targets/toggle body: { id }（id 为完整 ucode 或 slotToken；Telegram 🎯 按钮经 telegram-bot 转发）
+    if (req.method === 'POST' && pathname === '/api/release/targets/toggle') {
+      const body = await parseBody(req).catch(() => null)
+      const id = body?.id || body?.ucode || body?.token
+      if (!id) return json(res, { success: false, message: '缺少 id' }, 400)
+      const month = getReleaseMonthPrefix()
+      const found = releaseTargetStore.findSlot(month, String(id))
+      if (!found) return json(res, { success: false, message: '池子已过期或目标不存在' }, 404)
+      const result = releaseTargetStore.toggle(month, found.slot)
+      if (!result) return json(res, { success: false, message: '切换失败' }, 400)
+      console.log(`[放号指定] 切换指定：${found.slot.date} ${found.slot.time || ''} ${found.slot.place || ''}${found.slot.court || ''} → ${result.designated ? '已指定' : '已取消'}（共 ${result.count} 个）`)
+      return json(res, { success: true, designated: result.designated, count: result.count, slot: result.slot })
+    }
+
+    // POST /api/release/targets/clear — 清空指定名单（全部移入存档，原因：手动清空）
+    if (req.method === 'POST' && pathname === '/api/release/targets/clear') {
+      const month = getReleaseMonthPrefix()
+      const cleared = releaseTargetStore.clear(month)
+      console.log(`[放号指定] 接口清空指定名单：${cleared} 条已移入存档`)
+      return json(res, { success: true, cleared })
+    }
+
+    // DELETE /api/release/targets/:ucode — 移除一条指定（移入存档，原因：手动移除）
+    if (req.method === 'DELETE' && pathname.startsWith('/api/release/targets/')) {
+      const ucode = decodeURIComponent(pathname.replace('/api/release/targets/', ''))
+      const month = getReleaseMonthPrefix()
+      const removed = releaseTargetStore.remove(month, ucode)
+      if (!removed) return json(res, { success: false, message: '指定名单中没有该条目' }, 404)
+      console.log(`[放号指定] 接口移除指定：${removed.date} ${removed.time || ''} ${removed.place || ''}${removed.court || ''}（已入档）`)
+      return json(res, { success: true, removed, count: releaseTargetStore.list(month).length })
+    }
+
+    // POST /api/release/pool body: { platform?, push? } — 手动生成候选池（异步，完成后推送 Telegram；push=false 只落盘）
+    if (req.method === 'POST' && pathname === '/api/release/pool') {
+      const body = await parseBody(req).catch(() => null)
+      let name = body?.platform || null
+      if (!name) {
+        name = activePlatformNames().find(n => normalizeReleaseReminder(getReleaseReminderConfig(n))) || null
+      }
+      if (!name || !runtime[name]) return json(res, { success: false, message: '没有配置放号提醒的平台' }, 400)
+      const push = body?.push !== false
+      generateReleasePool(name, { push })
+        .then(r => { if (!r.success) console.log(`[放号指定] ${name} 手动生成候选池未成功: ${r.message}`) })
+        .catch(e => console.log(`[放号指定] ${name} 手动生成候选池失败:`, e.message))
+      return json(res, { success: true, message: '候选池生成已触发，完成后推送' })
     }
 
     // GET /api/slot/:id（id 为完整 ucode 或 slotToken，按钮只传 token 以规避 callback_data 64 字节限制）
