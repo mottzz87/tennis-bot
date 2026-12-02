@@ -624,77 +624,6 @@ function parseYen(text) {
   return Number(m[1].replace(/,/g, ''))
 }
 
-// 去掉 HTML 标签取纯文本（费用 HTML 解析用；与 extractFee 的 DOM 文本口径一致）
-function stripHtmlTags(s) {
-  return String(s || '').replace(/<[^>]*>/g, '')
-}
-
-/**
- * extractFee 的 HTML 字符串版（纯函数，可单测）：规则与 extractFee 完全
- * 一致——合计取 .total-fee 容器内 .fee 的文本；设施/照明分别汇总
- * dl.dl-item.mr-2（跳过 .narrow 重复行）中 dt 含「施設使用料」/
- * 「備品使用料」的 dd 金额；任一缺失为 null，三项全缺失返回 null。
- * 用于 API 直提成功后经 req GET 完成页 HTML 抓费用（无浏览器页面时）。
- */
-function parseFeeFromHtml(html) {
-  try {
-    const text = String(html || '')
-    if (!text) return null
-    let total = null
-    const tfIdx = text.indexOf('total-fee')
-    if (tfIdx >= 0) {
-      const seg = text.slice(tfIdx, tfIdx + 600)
-      const m = seg.match(/class="[^"]*\bfee\b[^"]*"[^>]*>([\s\S]*?)<\//)
-      if (m) total = parseYen(stripHtmlTags(m[1]))
-    }
-    const sums = { facility: 0, lighting: 0 }
-    const dlRe = /<dl\b[^>]*class="([^"]*)"[^>]*>([\s\S]*?)<\/dl>/g
-    let dm
-    while ((dm = dlRe.exec(text)) !== null) {
-      const classes = dm[1].split(/\s+/)
-      if (!classes.includes('dl-item') || !classes.includes('mr-2')) continue
-      if (classes.includes('narrow')) continue
-      const dtM = dm[2].match(/<dt[^>]*>([\s\S]*?)<\/dt>/)
-      const ddM = dm[2].match(/<dd[^>]*>([\s\S]*?)<\/dd>/)
-      if (!dtM || !ddM) continue
-      const label = stripHtmlTags(dtM[1])
-      const n = parseInt(stripHtmlTags(ddM[1]).replace(/[^\d]/g, ''), 10)
-      if (Number.isNaN(n)) continue
-      if (label.includes('施設使用料')) sums.facility += n
-      if (label.includes('備品使用料')) sums.lighting += n
-    }
-    const fee = {
-      facility: sums.facility || null,
-      lighting: sums.lighting || null,
-      total: total ?? null
-    }
-    if (fee.facility == null && fee.lighting == null && fee.total == null) return null
-    return fee
-  } catch {
-    return null
-  }
-}
-
-// 经 req GET 完成页 HTML 并解析费用；取不到/解析不出返回 null（不阻断预约，
-// 后续官网预约同步会从预约列表对账——与放号 API 形态抓不到费用时一致）。
-async function fetchFeeFromCompleteUrl(req, completeUrl) {
-  try {
-    if (!req || !completeUrl) return null
-    let path = String(completeUrl)
-    if (/^https?:\/\//i.test(path)) {
-      try {
-        const u = new URL(path)
-        path = u.pathname + u.search
-      } catch { return null }
-    }
-    const res = await req(path)
-    if (typeof res.status === 'function' && res.status() >= 400) return null
-    return parseFeeFromHtml(await res.text())
-  } catch {
-    return null
-  }
-}
-
 /**
  * 日常预订共用导航（游客态，req 任意来源）：navigateToMonth → 定位目标
  * 日期所在周期 → SearchCondition 拉月视图 → 找目标 some cells（跨面拼接
@@ -743,8 +672,45 @@ async function resolveDailyTimeUrl(req, slotData, scanDays, startOffset) {
 }
 
 /**
+ * 选格覆盖校验（纯函数，可单测）：窗口定义与 api-submit.js 的
+ * selectModelCells 完全一致——窗口 = [toHHMM(slot.start), toHHMM(slot.end))，
+ * 候选格是完整落在窗口内的逐时格。selectModelCells 对有 courts 拼接序列
+ * 的 slot 已在 buildTimeNextPayload 里按逐小时期望表判完整性，但无序列的
+ * 日常 slot 走「窗口内 vacant 全选」，只保证选中 ≥1 格：窗口内部分格被占
+ * 时会少选。本函数用 postTimeNext 回报的 selectedCells（[{from,to}]，
+ * HHMM 数值）做区间并集覆盖核对：逐小时单位 [h, h+100) 是否被选中区间
+ * 完整覆盖。返回 { covered, total, complete }；窗口不可解析或
+ * selectedCells 缺失时返回 null（无法判定，调用方按原行为继续）。
+ */
+function selectionCoverage(slotData, selectedCells) {
+  const startH = toHHMM(slotData && slotData.start)
+  const endH = toHHMM(slotData && slotData.end)
+  if (!Number.isFinite(startH) || !Number.isFinite(endH) || endH <= startH) return null
+  if (!Array.isArray(selectedCells)) return null
+  const total = (endH - startH) / 100
+  if (!Number.isInteger(total) || total <= 0) return null
+  const ivs = selectedCells
+    .map(c => [Number(c && c.from), Number(c && c.to)])
+    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a)
+    .sort((x, y) => x[0] - y[0])
+  const merged = []
+  for (const [a, b] of ivs) {
+    const last = merged[merged.length - 1]
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b)
+    else merged.push([a, b])
+  }
+  let covered = 0
+  for (let h = startH; h < endH; h += 100) {
+    if (merged.some(([a, b]) => a <= h && b >= h + 100)) covered++
+  }
+  return { covered, total, complete: covered === total }
+}
+
+/**
  * 日常预订 API 路径（2026-12-02，用户拍板日常预订也切 API）：游客导航 →
- * 同一 cookie jar 上 HTTP 登录 → postTimeNext → submitViaApi。
+ * 同一 cookie jar 上 HTTP 登录 → postTimeNext → 选格覆盖校验 →
+ * submitViaApi。成功不抓完成页费用（fee=null，用户口径：为一个金额多发
+ * 请求不值，金额靠官网预约同步 30 分钟内对账，与放号 HTTP 形态一致）。
  * 导航与登录共用一个 jar 是刻意的：SelectDays 的选择状态绑在 session
  * cookie 上，与浏览器流程「同 context 里 Next 后才登录」的会话演进完全
  * 等价（登录只往 jar 里加认证 cookie，不换 session）；若先用 loginViaHttp
@@ -767,7 +733,6 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   const doResolve = deps.resolveDailyTimeUrl || resolveDailyTimeUrl
   const doPostTimeNext = deps.postTimeNext || postTimeNext
   const doSubmit = deps.submitViaApi || submitViaApi
-  const doFetchFee = deps.fetchFeeFromCompleteUrl || fetchFeeFromCompleteUrl
   const client = createClient(baseUrl)
   const req = client.req
 
@@ -793,6 +758,21 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
     return { outcome: 'technical', reason: `API 时间页跳未成功（${hop.stage}: ${hop.message}）` }
   }
 
+  // 3.5 选格覆盖校验（2026-12-02 实测教训：请求 3h、其中 1 格已被占，
+  //     无序列 slot 的「窗口内全选」只订到 2h 却按 3h 报了成功）：实际
+  //     选中格未完整覆盖请求窗口 → 定论失败，不提交、不回退浏览器
+  //     （浏览器 selectTimeCells 是同一套选格逻辑，回退只会照样少订；
+  //     语义同放号路径 kind:'select' 的「选不全不硬订」）。校验零额外
+  //     请求：只比对 hop.meta.selectedCells 与请求窗口两个现成数据。
+  const coverage = selectionCoverage(slotData, hop.meta && hop.meta.selectedCells)
+  if (coverage && !coverage.complete) {
+    console.log(`[edogawa] 日常预订选格覆盖不完整，不提交（${slotData.place} ${slotData.date} ${slotData.time}，可订 ${coverage.covered}/${coverage.total} 格）`)
+    return {
+      outcome: 'final',
+      result: { success: false, message: `窗口内部分时段已被占用（可订 ${coverage.covered}/${coverage.total} 格），未提交` }
+    }
+  }
+
   // 4. 详情页直提：成功成定论；Next 阶段业务拒绝成定论（不回退，与
   //    放号路径 PR #23 同一规则）；其余（harvest/Validate/技术性 Next）
   //    回退浏览器——失败时未产生提交，浏览器流程从头走不会重复预订
@@ -801,11 +781,10 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   //    口径一致，最终由官网预约同步对账）。
   const api = await doSubmit({ req, html: hop.html, platformConfig })
   if (api.ok) {
-    const fee = api.completeUrl ? await doFetchFee(req, api.completeUrl) : null
-    console.log(`[edogawa] 日常预订 API 全链成功: ${slotData.place} ${slotData.date} ${slotData.time}`, fee ? `费用 ${fee.total ?? '-'}円` : '')
+    console.log(`[edogawa] 日常预订 API 全链成功: ${slotData.place} ${slotData.date} ${slotData.time}`)
     return {
       outcome: 'final',
-      result: { success: true, message: `已提交预约: ${slotData.place} ${slotData.date} ${slotData.time}`, fee }
+      result: { success: true, message: `已提交预约: ${slotData.place} ${slotData.date} ${slotData.time}`, fee: null }
     }
   }
   if (api.kind === 'business') {
@@ -1580,8 +1559,7 @@ module.exports = {
   bookSlotViaApi,
   bookSlotViaBrowser,
   resolveDailyTimeUrl,
-  parseFeeFromHtml,
-  fetchFeeFromCompleteUrl,
+  selectionCoverage,
   prepareSession,
   prepareHttpSession,
   bookBatchesWithPreparedSession,
