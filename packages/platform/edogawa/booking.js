@@ -21,6 +21,7 @@ const {
   addDaysJst,
   daysToEndOfNextMonth
 } = require('./flow')
+const { submitViaApi } = require('./api-submit')
 
 // 当天放号时刻（JST，毫秒时间戳），来自 RELEASE_REMINDER.OPEN_AT（默认 12:00）
 // 注意：parseHHMM 返回 [h, mi] 数组（或 null），不是 { h, m }。
@@ -1114,9 +1115,29 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
         }
       }
       await clickNext(page, { fast: true })
-      await fillApplyDetail(page, platformConfig)
-      const fee = await extractFee(page)
-      const result = await submitApply(page, { skipLoginCheck: true, fast: true })
+      // API 直提优先（放号路径专用，2026-12-02 用户拍板 B 方案）：详情页字段
+      // 收割 → Validate → Next，全程走同一 context 的 HTTP 请求，不再驱动
+      // 页面表单（2026-11-12 实战中 UI 填表是主要流程性失败点）。任一步失败
+      // 都回退到下面的 UI 路径（fillApplyDetail+submitApply）完成本批，
+      // 不中断批量；回退后失败分类/重试沿用既有逻辑（submitApply 的结果
+      // 判断、时刻前 2 秒重试等都不变）。费用：API 成功时去完成页抓
+      // extractFee，抓不到置 null（后续官网预约同步会从预约列表对账）。
+      let fee = null
+      let result = null
+      const api = await submitViaApi({ req, page, platformConfig })
+      if (api.ok) {
+        console.log(`[edogawa] API 直提成功: ${batchLabel}`)
+        if (api.completeUrl) {
+          await page.goto(api.completeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+          fee = await extractFee(page)
+        }
+        result = { ok: true, url: api.completeUrl, note: 'API直提' }
+      } else {
+        console.log(`[edogawa] API 直提未成功（${api.stage}: ${api.message}），回退 UI 路径`)
+        await fillApplyDetail(page, platformConfig)
+        fee = await extractFee(page)
+        result = await submitApply(page, { skipLoginCheck: true, fast: true })
+      }
       if (!result.ok) {
         lastError = result.message
         // 业务失败（已被预约等）不重试；放号时刻后任何失败都不重试——
