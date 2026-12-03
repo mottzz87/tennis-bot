@@ -499,11 +499,12 @@ async function quickStatus(bot, chatId) {
 // - 每条预订一行全宽按钮，标签沿用 PR #42 构成但去掉铃铛图标（场馆
 //   emoji + 短名 + 面 + 完整日期 + 起止时间），不带金额（💰）与时长；
 //   全宽保证日期时间不被截断。
-// - 行本身就是取消入口：江户川条目回调 cancel_site_（PR #46 原地确认
-//   流程：该消息变确认卡 → 取消中反馈 → 成功刷新/失败 alert）；市川
-//   条目回调 cancel_na_，点按只弹「市川的预约无法在线取消」提示，绝不
-//   走江户川取消流。原 try_del_（删除本地记录）与独立 🚫 取消行、
-//   组间分隔行一并取消，本视图不再产生 try_del_ / noop_sep。
+// - 行本身就是取消入口：江户川条目回调 cancel_site_（PR #48 行级变身：
+//   只改键盘，被点行原位换成 [确认取消][返回] → 取消中反馈 → 成功删行
+//   并刷新计数/失败恢复原行 + alert）；市川条目回调 cancel_na_，点按只
+//   弹「市川的预约无法在线取消」提示，绝不走江户川取消流。原 try_del_
+//   （删除本地记录）与独立 🚫 取消行、组间分隔行一并取消，本视图不再
+//   产生 try_del_ / noop_sep。
 // - 条目多时按 Telegram 按钮上限截断（一行一条 = 一条一个按钮），
 //   被截条数在正文注明。
 // 短日期："12.03（木）" → "12/03（木）"；dateDisplay 缺失时由 ISO date 生成。
@@ -618,6 +619,13 @@ function recordWindowMinutes(d) {
 // 本身编辑成确认卡，手指在哪确认就在哪，不用滑到聊天底部；点确认的
 // 瞬间先回 toast 并把卡片改成「⏳ 正在取消」处理中状态（摘掉按钮防重复
 // 点），不再出现点了没反应的空窗。
+// PR #48 再改版（用户试了整卡变身后否决，亲自定版）：预约记录视图撤销
+// 整卡变身，改「行级变身」——点某行只改键盘（editMessageReplyMarkup，
+// 正文不动），被点那一行在原位置换成 [✅ 确认取消][↩️ 返回]；确认后该
+// 行变「⏳ 取消中…」惰性按钮，成功就把该行从键盘删掉并刷新标题计数，
+// 失败恢复原行 + show_alert。Tennis Bear 同场警告改随变身 toast 带出。
+// 整卡路径（inplaceCancelCards / sendCancelConfirmCard 兜底）只保留兼容
+// 历史消息上的旧确认卡，本视图不再产生。
 // inplaceCancelCards 登记被变身成确认卡的消息（key=`chatId:messageId`
 // → token）：cancel_back / cancel_go_ 据此区分原地卡与兜底新消息卡。
 // 进程内存态，重启即失——丢失时两个回调自动退回旧行为（删卡 / 卡内
@@ -625,20 +633,106 @@ function recordWindowMinutes(d) {
 const inplaceCancelCards = new Map()
 const cancelInFlight = new Set()
 
-// 取消确认卡内容（文案 + 按钮）：新消息发送与原地变身共用。场馆/日期/
-// 时间/金额 + 不可逆提示；同日同时段对得上 Tennis Bear 未来活动时多一
-// 行提醒（monitor /api/bear-day 拿不到就跳过，不阻断）。
-async function buildCancelConfirmCard(record) {
-  const pc = await getPlatformConfig(record.platform)
-  let bearNote = ''
+// Tennis Bear 同场校验（PR #39）：该记录的时段与 monitor /api/bear-day
+// 的未来活动块重叠则返回 true；拿不到行程按无重叠处理，不阻断取消。
+async function hasBearOverlap(record) {
   try {
     const res = await monitorApi('GET', `/api/bear-day?date=${encodeURIComponent(record.date)}`)
     const blocks = res.data?.success ? (res.data.blocks || []) : []
     const w = recordWindowMinutes(record)
-    if (w && blocks.some(b => b.start < w.end && w.start < b.end)) {
-      bearNote = '\n⚠️ 这场有 Tennis Bear 活动，场地取消后活动需另行处理'
+    return !!(w && blocks.some(b => b.start < w.end && w.start < b.end))
+  } catch { /* 拿不到行程就跳过提示 */ return false }
+}
+
+// ---- 行级变身的键盘手术（PR #48，纯函数，可单测） ----
+// 找到含指定 callback_data 的行下标；找不到返回 -1。
+function findKeyboardRowIndex(rows, callbackData) {
+  if (!Array.isArray(rows)) return -1
+  return rows.findIndex(row => Array.isArray(row) && row.some(b => b && b.callback_data === callbackData))
+}
+
+// 把含指定 callback_data 的整行换成 newRow；找不到返回 null。
+function replaceKeyboardRow(rows, callbackData, newRow) {
+  const idx = findKeyboardRowIndex(rows, callbackData)
+  if (idx < 0) return null
+  return rows.map((row, i) => (i === idx ? newRow : row))
+}
+
+// 把含指定 callback_data 的整行删掉；找不到返回 null。
+function removeKeyboardRow(rows, callbackData) {
+  const idx = findKeyboardRowIndex(rows, callbackData)
+  if (idx < 0) return null
+  return rows.filter((_, i) => i !== idx)
+}
+
+// 行级确认行：[✅ 确认取消][↩️ 返回]（确认仍走唯一的 cancel_go_ 执行点）
+function confirmCancelRow(token) {
+  return [
+    { text: '✅ 确认取消', callback_data: `cancel_go_${token}` },
+    { text: '↩️ 返回', callback_data: `cancel_rowback_${token}` }
+  ]
+}
+
+// 取消执行中的惰性行（防重复点；点中只回「正在取消中」提示）
+function busyCancelRow(token) {
+  return [{ text: '⏳ 取消中…', callback_data: `cancel_busy_${token}` }]
+}
+
+// 这块键盘是不是预约记录列表：任一行带 cancel_site_ / cancel_na_ 行按钮
+// 即是（整卡确认卡只有 [确认取消][返回] 一行，据此与行级上下文区分）。
+function isRecordsListRows(rows) {
+  if (!Array.isArray(rows)) return false
+  return rows.some(row => Array.isArray(row) && row.some(b => b && typeof b.callback_data === 'string' &&
+    (b.callback_data.startsWith('cancel_site_') || b.callback_data.startsWith('cancel_na_'))))
+}
+
+// 单条记录的行按钮（与 buildFutureBookedButtons 同口径）：行恢复时重建用。
+function buildRecordRowButton(record, platformConfig) {
+  const isEdo = record.platform === 'edogawa'
+  return {
+    text: formatRecordButtonLabel(record, platformConfig),
+    callback_data: isEdo ? `cancel_site_${slotToken(record.ucode)}` : `cancel_na_${slotToken(record.ucode)}`
+  }
+}
+
+// 取消失败/异常后把「取消中/确认」行恢复成原预订行：按当前数据重建该行
+// 按钮；记录已不在未来列表（如已开始）则直接删行，不留假按钮。
+async function restoreCancelRow(bot, chatId, messageId, rows, token) {
+  try {
+    let newRows = null
+    try {
+      const res = await bookingApi('GET', '/api/booked/schedule')
+      const record = (res.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
+      if (record) {
+        const pc = await getPlatformConfig(record.platform)
+        const btn = buildRecordRowButton(record, pc)
+        newRows = replaceKeyboardRow(rows, `cancel_busy_${token}`, [btn]) ||
+          replaceKeyboardRow(rows, `cancel_go_${token}`, [btn])
+      }
+    } catch (e) { /* 取不到记录就走删行兜底 */ }
+    if (!newRows) {
+      newRows = removeKeyboardRow(rows, `cancel_busy_${token}`) ||
+        removeKeyboardRow(rows, `cancel_go_${token}`)
     }
-  } catch { /* 拿不到行程就跳过提示 */ }
+    if (newRows) {
+      await bot.editMessageReplyMarkup({ inline_keyboard: newRows }, {
+        chat_id: chatId,
+        message_id: messageId
+      })
+    }
+  } catch (e) {
+    console.warn('[cancel] 恢复行失败:', e.message)
+  }
+}
+
+// 取消确认卡内容（文案 + 按钮）：新消息发送与原地变身共用（PR #48 起仅
+// 作行级变身失败时的兜底与历史消息兼容）。场馆/日期/时间/金额 + 不可逆
+// 提示；同日同时段对得上 Tennis Bear 未来活动时多一行提醒。
+async function buildCancelConfirmCard(record) {
+  const pc = await getPlatformConfig(record.platform)
+  const bearNote = (await hasBearOverlap(record))
+    ? '\n⚠️ 这场有 Tennis Bear 活动，场地取消后活动需另行处理'
+    : ''
   const text =
     `🚫 *确认取消预约？*\n━━━━━━━━━━━━━━\n` +
     `${formatSlotText(record, pc, { style: 'detail', showFee: true })}\n\n` +
@@ -1508,45 +1602,94 @@ function registerHandlers(bot) {
       return
     }
 
-    // --- 官网真取消（江户川）：出确认卡（PR #46 原地变身优先） ---
+    // --- 官网真取消（江户川）：行级变身（PR #48 定版，只改键盘） ---
     if (data.startsWith('cancel_site_')) {
       const token = data.replace('cancel_site_', '')
-      await bot.answerCallbackQuery(query.id, { text: '🚫 加载中' })
+      let answered = false
+      const answer = async (opts) => {
+        if (answered) return
+        answered = true
+        try { await bot.answerCallbackQuery(query.id, opts) } catch (e) { /* 应答失败不阻断 */ }
+      }
       try {
         const res = await bookingApi('GET', '/api/booked/schedule')
         const record = (res.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
         if (!record) {
-          await bot.sendMessage(chatId, '⚠️ 该预约已不在未来列表中（可能已开始或已取消）')
+          await answer({ text: '⚠️ 该预约已不在未来列表中（可能已开始或已取消）', show_alert: true })
           return
         }
         if (record.platform !== 'edogawa') {
-          await bot.sendMessage(chatId, '⚠️ 仅江户川预约支持在线取消')
+          await answer({ text: '⚠️ 仅江户川预约支持在线取消', show_alert: true })
           return
         }
-        // 首选原地变身：把用户刚点的这条列表消息本身编辑成确认卡，
-        // 确认按钮就在手指底下；编辑失败（如消息超出可编辑时限）才
-        // 回退到旧行为——另发一条新消息确认卡。
+        // Tennis Bear 同场警告随变身 toast 带出（PR #48：不再变整卡，
+        // 警告只进应答文案；toast 是一行短文案，放得下）。
+        const bear = await hasBearOverlap(record)
+        await answer(bear
+          ? { text: '⚠️ 这场有 Tennis Bear 活动，取消后活动需另行处理' }
+          : { text: '🚫 请选择「确认取消」或「返回」' })
+        // 行级变身：只改键盘——被点那一行在原位置换成
+        // [✅ 确认取消][↩️ 返回]，正文与其它行纹丝不动。
+        const rows = query.message?.reply_markup?.inline_keyboard || []
+        const newRows = replaceKeyboardRow(rows, data, confirmCancelRow(token))
         let transformed = false
-        const msgId = query.message?.message_id
-        if (msgId) {
+        if (newRows && query.message?.message_id) {
           try {
-            const card = await buildCancelConfirmCard(record)
-            await bot.editMessageText(card.text, {
+            await bot.editMessageReplyMarkup({ inline_keyboard: newRows }, {
               chat_id: chatId,
-              message_id: msgId,
-              parse_mode: 'Markdown',
-              reply_markup: card.replyMarkup
+              message_id: query.message.message_id
             })
-            inplaceCancelCards.set(`${chatId}:${msgId}`, token)
             transformed = true
           } catch (e) {
-            console.warn('[cancel_site] 原地变身失败，回退新消息确认卡:', e.message)
+            console.warn('[cancel_site] 行级变身失败，回退新消息确认卡:', e.message)
           }
         }
+        // 键盘对不上/编辑失败才回退旧行为——另发一条新消息确认卡
+        // （PR #39/#46 兜底路径，保留兼容）。
         if (!transformed) await sendCancelConfirmCard(bot, chatId, record)
       } catch (e) {
-        await bot.sendMessage(chatId, `❌ 加载取消确认失败: ${e.message}`)
+        if (!answered) {
+          await answer({ text: `❌ 加载取消确认失败：${e.message}`.slice(0, 200), show_alert: true })
+        } else {
+          await bot.sendMessage(chatId, `❌ 加载取消确认失败: ${e.message}`)
+        }
       }
+      return
+    }
+
+    // --- 行级确认：返回（PR #48，只恢复被点那一行，其它行不动） ---
+    if (data.startsWith('cancel_rowback_')) {
+      const token = data.replace('cancel_rowback_', '')
+      await bot.answerCallbackQuery(query.id, { text: '已返回，未取消' })
+      const rows = query.message?.reply_markup?.inline_keyboard || []
+      let restored = false
+      try {
+        const res = await bookingApi('GET', '/api/booked/schedule')
+        const record = (res.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
+        if (record) {
+          const pc = await getPlatformConfig(record.platform)
+          const newRows = replaceKeyboardRow(rows, `cancel_go_${token}`, [buildRecordRowButton(record, pc)])
+          if (newRows) {
+            await bot.editMessageReplyMarkup({ inline_keyboard: newRows }, {
+              chat_id: chatId,
+              message_id: query.message.message_id
+            })
+            restored = true
+          }
+        }
+      } catch (e) {
+        console.warn('[cancel_rowback] 恢复行失败:', e.message)
+      }
+      if (!restored) {
+        // 行恢复不了（记录已不在/键盘对不上）：整表按当前数据重渲染兜底
+        try { await renderFutureBookedInPlace(bot, chatId, query.message.message_id) } catch (e) { /* 作罢 */ }
+      }
+      return
+    }
+
+    // --- 取消中惰性按钮（PR #48）：点中只回一句正在取消 ---
+    if (data.startsWith('cancel_busy_')) {
+      await bot.answerCallbackQuery(query.id, { text: '⏳ 正在取消中，请稍候' })
       return
     }
 
@@ -1583,9 +1726,16 @@ function registerHandlers(bot) {
       const msgId = query.message?.message_id
       const cardKey = `${chatId}:${msgId}`
       const inPlace = inplaceCancelCards.has(cardKey)
+      // PR #48 行级上下文：消息是预约记录列表（除确认行外还有
+      // cancel_site_/cancel_na_ 行按钮）且不在整卡登记里 → 全程只动
+      // 被点那一行；整卡卡片（历史消息兼容）继续走下面的旧收尾。
+      const listRows = query.message?.reply_markup?.inline_keyboard || []
+      const rowContext = !inPlace && isRecordsListRows(listRows)
+      let busyRows = null
       try {
-        // 即时反馈（PR #46）：先 toast，再把卡片改成处理中状态并摘掉
-        // 按钮——取消要跑数秒（登录→定位→提交→回读），期间不再空白。
+        // 即时反馈（PR #46）：先 toast，再改成处理中状态——行级上下文
+        // 只把确认行换成「⏳ 取消中…」惰性行（PR #48），整卡上下文沿用
+        // 整卡改文案（PR #46）。取消要跑数秒，期间不再空白。
         await bot.answerCallbackQuery(query.id, { text: '⏳ 正在向官网取消…' })
         // 场次短标签（处理中/结果文案用）；取不到不阻断取消本身
         let label = ''
@@ -1595,21 +1745,64 @@ function registerHandlers(bot) {
           if (rec) label = shortRecordTag(rec)
         } catch (e) { /* 标签缺失不阻断 */ }
         const labelText = label ? `：${label}` : ''
-        try {
-          await bot.editMessageText(`⏳ 正在取消${labelText}…`, {
-            chat_id: chatId,
-            message_id: msgId
-          })
-        } catch (e) { /* 处理中状态编辑失败不阻断，继续执行取消 */ }
+        if (rowContext) {
+          busyRows = replaceKeyboardRow(listRows, `cancel_go_${token}`, busyCancelRow(token))
+          if (busyRows) {
+            try {
+              await bot.editMessageReplyMarkup({ inline_keyboard: busyRows }, {
+                chat_id: chatId,
+                message_id: msgId
+              })
+            } catch (e) { /* 处理中行编辑失败不阻断，继续执行取消 */ }
+          }
+        } else {
+          try {
+            await bot.editMessageText(`⏳ 正在取消${labelText}…`, {
+              chat_id: chatId,
+              message_id: msgId
+            })
+          } catch (e) { /* 处理中状态编辑失败不阻断，继续执行取消 */ }
+        }
         const res = await bookingApi('POST', '/api/booked/cancel', { uid: token })
         const ok = !!res.data?.success
         const msg = res.data?.message || (ok ? '已取消' : '取消失败')
         if (ok) {
           inplaceCancelCards.delete(cardKey)
           // 完成 toast 尽力而为（同一 query 的二次应答可能被 Telegram
-          // 拒绝，失败无妨——列表里的结果行才是必达反馈）
+          // 拒绝，失败无妨——行级删行/整卡结果行才是必达反馈）
           try { await bot.answerCallbackQuery(query.id, { text: `✅ 已取消${labelText}` }) } catch (e) { /* 二次应答被拒则忽略 */ }
-          if (inPlace) {
+          if (rowContext) {
+            // 成功（PR #48 定版）：把该行从键盘删掉（其余行上移），并
+            // 按当前数据刷新正文标题计数；正文其余内容不动版式。
+            const baseRows = busyRows || listRows
+            const finalRows = removeKeyboardRow(baseRows, `cancel_busy_${token}`) ||
+              removeKeyboardRow(baseRows, `cancel_go_${token}`) || baseRows
+            let refreshed = false
+            try {
+              const view = await buildFutureBookedView(Infinity)
+              if (view) {
+                await bot.editMessageText(view.text, {
+                  chat_id: chatId,
+                  message_id: msgId,
+                  reply_markup: { inline_keyboard: finalRows }
+                })
+              } else {
+                await bot.editMessageText(`✅ 已取消${labelText}\n📚 暂无未来预约记录`, {
+                  chat_id: chatId,
+                  message_id: msgId
+                })
+              }
+              refreshed = true
+            } catch (e) { /* 计数刷新失败则只删行兜底 */ }
+            if (!refreshed) {
+              try {
+                await bot.editMessageReplyMarkup({ inline_keyboard: finalRows }, {
+                  chat_id: chatId,
+                  message_id: msgId
+                })
+              } catch (e) { /* 删行也失败就作罢，toast 已达 */ }
+            }
+          } else if (inPlace) {
             // 原地卡：编辑回刷新后的列表（该条已消失），结果写在说明区首行
             try {
               await renderFutureBookedInPlace(bot, chatId, msgId, `✅ 已取消${labelText}`)
@@ -1632,7 +1825,10 @@ function registerHandlers(bot) {
           // 失败：show_alert 是 Telegram 唯一的真弹窗，用在最该被看见的
           // 失败上（同样尽力而为，二次应答被拒时列表里的结果行必达）
           try { await bot.answerCallbackQuery(query.id, { text: `❌ 取消未成功：${msg}`.slice(0, 200), show_alert: true }) } catch (e) { /* 二次应答被拒则忽略 */ }
-          if (inPlace) {
+          if (rowContext) {
+            // 失败（PR #48）：被点行恢复成原预订按钮，其余行不动
+            await restoreCancelRow(bot, chatId, msgId, busyRows || listRows, token)
+          } else if (inPlace) {
             inplaceCancelCards.delete(cardKey)
             try {
               await renderFutureBookedInPlace(bot, chatId, msgId, `❌ 取消未成功：${msg}`)
@@ -1654,7 +1850,10 @@ function registerHandlers(bot) {
         }
       } catch (e) {
         try { await bot.answerCallbackQuery(query.id, { text: `❌ 取消请求失败：${e.message}`.slice(0, 200), show_alert: true }) } catch (e2) { /* 二次应答被拒则忽略 */ }
-        if (inPlace) {
+        if (rowContext) {
+          // 异常（PR #48）：同失败处理——恢复被点行，其余行不动
+          await restoreCancelRow(bot, chatId, msgId, busyRows || listRows, token)
+        } else if (inPlace) {
           inplaceCancelCards.delete(cardKey)
           try {
             await renderFutureBookedInPlace(bot, chatId, msgId, `❌ 取消请求失败：${e.message}`)
