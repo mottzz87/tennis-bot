@@ -2516,6 +2516,22 @@ const server = http.createServer(async (req, res) => {
       })
     }
 
+    // GET /api/bear-day?date=YYYY-MM-DD — 某天 Tennis Bear 行程时间块
+    // （取消预约确认卡用它提示「这场有活动」；抓取失败如实返回 success:false，
+    // 调用方拿不到就跳过提示，不阻断取消流程）
+    if (req.method === 'GET' && pathname === '/api/bear-day') {
+      const date = url.searchParams.get('date') || ''
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        return json(res, { success: false, message: 'date 参数不合法' }, 400)
+      }
+      try {
+        const blocks = await fetchBearDayBlocks(date)
+        return json(res, { success: true, date, blocks })
+      } catch (e) {
+        return json(res, { success: false, message: e.message }, 500)
+      }
+    }
+
     // GET /api/stats
     if (req.method === 'GET' && pathname === '/api/stats') {
       const allPlaceMaps = {}

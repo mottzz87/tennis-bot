@@ -14,6 +14,7 @@
  *   GET  /api/booked           -> 全部预约记录
  *   GET  /api/booked/schedule  -> 未开始预约（按时间排序）
  *   POST /api/booked/disable-reminder  { uid }
+ *   POST /api/booked/cancel   { uid }                  江户川官网真取消（回读验证后同步移除本地记录）
  *   POST /api/booked/sync     -> 手动触发官网预约同步对账（江户川，只读）
  *   POST /api/config/reload   -> 从 Monitor 热重拉配置并生效（失败保留现有配置，如实返回结果）
  *   DELETE /api/booked/:uid
@@ -119,6 +120,7 @@ const parkStore = createParkedSessionManager({ isBatchRunning: () => batchRunnin
 // 放号日 11:00–12:20（保护预热单会话）。抓取失败整轮跳过，不动本地数据。
 const SYNC_INTERVAL_MS = (Number(process.env.BOOKING_SYNC_INTERVAL_MINUTES) > 0 ? Number(process.env.BOOKING_SYNC_INTERVAL_MINUTES) : 30) * 60 * 1000
 let syncRunning = false
+let cancelRunning = false // 官网取消进行中（与同步/预订互斥：官网单点登录，互踢）
 let lastSync = null // { at, trigger, ok, added, removed, backfilled, message }
 
 function inSyncReleaseBlock(platformConfig) {
@@ -132,6 +134,10 @@ function inSyncReleaseBlock(platformConfig) {
 
 async function runBookingSync(trigger) {
   if (syncRunning) return { success: false, message: '同步进行中' }
+  if (cancelRunning) {
+    console.log(`[booking-sync] 官网取消进行中，本轮跳过（trigger=${trigger}）`)
+    return { success: false, message: '官网取消进行中，本轮跳过' }
+  }
   if (activeCount > 0 || batchRunning || parkStore.current() || preparing) {
     const message = '预约/预热占用中，本轮跳过'
     console.log(`[booking-sync] ${message}（trigger=${trigger}）`)
@@ -429,6 +435,57 @@ async function handleBookBatch(body) {
   }
 }
 
+// 官网真取消（江户川）：按 uid 定位本地记录 → 适配器纯 HTTP 取消（按次
+// 登录、回读验证）→ 成功后把本地记录一并移除（先备份，与同步对账同一套
+// 落盘习惯；即使本地移除失败，30 分钟内的官网同步也会按「官网已无此
+// 预约」对账删掉，不会双写冲突）。bot 订的与官网订的（origin: site-sync）
+// 都是用户账号下的官网预约，一视同仁可取消。
+// 与预订/预热/同步互斥（官网单点登录， concurrent 登录会互踢）：占用中
+// 返回 409 让用户稍后再试。站点业务拒绝判 final，不重试。
+async function handleCancelBooked(body) {
+  const { uid } = body || {}
+  if (!uid) return { status: 400, body: { success: false, message: '缺少 uid' } }
+  const slots = await storage.getBookedSlots()
+  const record = slots.find(s => matchBooked(s, uid))
+  if (!record) {
+    return { status: 404, body: { success: false, message: '未找到对应预约记录（可能已取消）' } }
+  }
+  if (record.platform !== 'edogawa') {
+    return { status: 400, body: { success: false, message: '仅江户川预约支持在线取消' } }
+  }
+  if (activeCount > 0 || batchRunning || preparing || parkStore.current() || syncRunning || cancelRunning) {
+    return { status: 409, body: { success: false, message: '预约/预热/同步进行中，请稍后再试' } }
+  }
+  const adapter = loadPlatform('edogawa')
+  if (!adapter || typeof adapter.cancelReservation !== 'function') {
+    return { status: 500, body: { success: false, message: 'edogawa 适配器不可用' } }
+  }
+  cancelRunning = true
+  try {
+    const result = await adapter.cancelReservation(record)
+    if (!result.success) {
+      console.log(`[booking-cancel] 取消未成功（${record.place} ${record.court} ${record.date} ${record.time}）: ${result.message}`)
+      return {
+        status: result.kind === 'business' ? 422 : 500,
+        body: { success: false, message: result.message, kind: result.kind || 'technical' }
+      }
+    }
+    // 官网侧已确认（回读验证过 / 本就已无此预约）：移除本地记录
+    const livePath = path.join(DATA_DIR, 'bookedSlots.json')
+    if (fs.existsSync(livePath)) {
+      fs.copyFileSync(livePath, path.join(DATA_DIR, `bookedSlots.json.bak-cancel-${Date.now()}`))
+    }
+    const latest = await storage.getBookedSlots()
+    await storage.saveBookedSlots(latest.filter(s => s.uid !== record.uid))
+    console.log(`[booking-cancel] 已取消并移除本地记录: ${record.place} ${record.court} ${record.date} ${record.time}${result.alreadyGone ? '（官网本已无此预约）' : ''}`)
+    return { status: 200, body: { success: true, message: result.message, alreadyGone: !!result.alreadyGone } }
+  } catch (e) {
+    return { status: 500, body: { success: false, message: e.message, kind: 'technical' } }
+  } finally {
+    cancelRunning = false
+  }
+}
+
 // ========================
 // Router
 // ========================
@@ -529,6 +586,13 @@ const server = http.createServer(async (req, res) => {
       if (!found) return json(res, { success: false, message: '未找到' }, 404)
       await storage.saveBookedSlots(updated)
       return json(res, { success: true, reminderEnabled: newState })
+    }
+
+    // POST /api/booked/cancel（江户川官网真取消：回读验证后同步移除本地记录）
+    if (req.method === 'POST' && pathname === '/api/booked/cancel') {
+      const body = await parseBody(req)
+      const result = await handleCancelBooked(body)
+      return json(res, result.body, result.status)
     }
 
     // POST /api/booked/sync（手动触发官网预约同步对账）

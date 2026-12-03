@@ -26,6 +26,7 @@ const {
 } = require('./flow')
 const { bookSlot, prepareSession, bookBatchesWithPreparedSession } = require('./booking')
 const { fetchReservationEntries, siteEntryToRecord } = require('./reservations')
+const { cancelReservationViaHttp } = require('./cancel')
 
 const PLATFORM_NAME = 'edogawa'
 
@@ -251,6 +252,12 @@ class EdogawaAdapter {
   // 放号窗口批量抢场（ADDITIVE）：单会话内按优先级逐批抢（每批 1 个时段，一次申请）。
   async bookPrepared(prepared, slots, platformConfig) {
     return bookBatchesWithPreparedSession(this, prepared, slots, platformConfig)
+  }
+
+  // 官网预约取消（纯 HTTP，按次登录）：在官网列表定位记录对应的条目，
+  // 走「选取消 → Next → 确认页提交」并回读验证。见 ./cancel.js 的探查结论。
+  async cancelReservation(record) {
+    return cancelReservationViaHttp(this._baseUrl, record)
   }
 
   // 官网预约同步（只读）：登录官网读预约列表，映射成 bot 预约记录形状返回。

@@ -494,36 +494,86 @@ async function quickStatus(bot, chatId) {
   }
 }
 
+// 预约记录（PR #39 起）：只列未来预约（近→远，/api/booked/schedule 已排序）。
+// 每条保留原信息按钮（点按走本地记录删除的二次确认）；江户川条目额外带
+// 「🚫 取消预约」——那是官网真取消（整条、不可逆），点后先出确认卡，
+// 确认才提交（见 cancel_site_/cancel_go_ 回调）。
+async function buildFutureBookedButtons(list) {
+  return Promise.all(list.map(async d => {
+    const pc = await getPlatformConfig(d.platform)
+    const meta = pc.PLACE_MAP?.[d.place] || {}
+    const placeShort = (meta.short || d.place || '').trim()
+    const court = displayCourt(d)
+    const t = formatTimeDisplay(d.time || `${d.start}-${d.end}`)
+    const date = d.dateDisplay || d.date
+    const bell = d.reminderEnabled === false ? '🔕' : '🔔'
+    const fee = d.totalFee ? ` 💰${d.totalFee}` : ''
+    const info = `${bell} ${meta.emoji || '🎾'} ${placeShort} ${court} · ${date} ${t}${fee}`
+    const row = [{ text: info, callback_data: `try_del_${slotToken(d.ucode)}` }]
+    if (d.platform === 'edogawa') {
+      row.push({ text: '🚫 取消预约', callback_data: `cancel_site_${slotToken(d.ucode)}` })
+    }
+    return row
+  }))
+}
+
+async function sendFutureBooked(bot, chatId, limit) {
+  const res = await bookingApi('GET', '/api/booked/schedule')
+  const slots = res.data?.slots || []
+  if (slots.length === 0) {
+    await bot.sendMessage(chatId, '📚 暂无未来预约记录')
+    return
+  }
+  const list = slots.slice(0, limit)
+  const buttons = await buildFutureBookedButtons(list)
+  const hasEdo = list.some(d => d.platform === 'edogawa')
+  await bot.sendMessage(chatId,
+    `📚 预约记录（未来 ${list.length}/${slots.length} 条）\n━━━━━━━━━━━━━━${hasEdo ? '\n江户川的预约可点「🚫 取消预约」在官网真取消' : ''}`,
+    { reply_markup: { inline_keyboard: buttons } }
+  )
+}
+
 async function quickBooked(bot, chatId) {
   try {
-    const res = await bookingApi('GET', '/api/booked')
-    const slots = res.data?.slots || []
-    if (slots.length === 0) {
-      await bot.sendMessage(chatId, '📚 暂无预约记录')
-      return
-    }
-    const list = slots.slice()
-      .sort((a, b) => (parseSlotStartDateTimeSafe(b)?.getTime() || 0) - (parseSlotStartDateTimeSafe(a)?.getTime() || 0))
-      .slice(0, 12)
-    const buttons = await Promise.all(list.map(async d => {
-      const pc = await getPlatformConfig(d.platform)
-      const meta = pc.PLACE_MAP?.[d.place] || {}
-      const placeShort = (meta.short || d.place || '').trim()
-      const court = displayCourt(d)
-      const t = formatTimeDisplay(d.time || `${d.start}-${d.end}`)
-      const date = d.dateDisplay || d.date
-      const bell = d.reminderEnabled === false ? '🔕' : '🔔'
-      const fee = d.totalFee ? ` 💰${d.totalFee}` : ''
-      const info = `${bell} ${meta.emoji || '🎾'} ${placeShort} ${court} · ${date} ${t}${fee}`
-      return [{ text: info, callback_data: `try_del_${slotToken(d.ucode)}` }]
-    }))
-    await bot.sendMessage(chatId,
-      `📚 预约记录（最近 ${list.length}/${slots.length} 条）\n━━━━━━━━━━━━━━`,
-      { reply_markup: { inline_keyboard: buttons } }
-    )
+    await sendFutureBooked(bot, chatId, 12)
   } catch (e) {
     await bot.sendMessage(chatId, `❌ 获取预约记录失败: ${e.message}`)
   }
+}
+
+// 记录时间窗（分钟）——Tennis Bear 活动重叠判定用
+function recordWindowMinutes(d) {
+  const m = String(d?.time || '').match(/(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})/)
+  if (!m) return null
+  return { start: Number(m[1]) * 60 + Number(m[2]), end: Number(m[3]) * 60 + Number(m[4]) }
+}
+
+// 取消确认卡：场馆/日期/时间/金额 + 不可逆提示；同日同时段对得上 Tennis
+// Bear 未来活动时多一行提醒（monitor /api/bear-day 拿不到就跳过，不阻断）。
+async function sendCancelConfirmCard(bot, chatId, record) {
+  const pc = await getPlatformConfig(record.platform)
+  let bearNote = ''
+  try {
+    const res = await monitorApi('GET', `/api/bear-day?date=${encodeURIComponent(record.date)}`)
+    const blocks = res.data?.success ? (res.data.blocks || []) : []
+    const w = recordWindowMinutes(record)
+    if (w && blocks.some(b => b.start < w.end && w.start < b.end)) {
+      bearNote = '\n⚠️ 这场有 Tennis Bear 活动，场地取消后活动需另行处理'
+    }
+  } catch { /* 拿不到行程就跳过提示 */ }
+  const text =
+    `🚫 *确认取消预约？*\n━━━━━━━━━━━━━━\n` +
+    `${formatSlotText(record, pc, { style: 'detail', showFee: true })}\n\n` +
+    `⚠️ 取消后立即释放、不可恢复${bearNote}`
+  await bot.sendMessage(chatId, text, {
+    parse_mode: 'Markdown',
+    reply_markup: {
+      inline_keyboard: [[
+        { text: '✅ 确认取消', callback_data: `cancel_go_${slotToken(record.ucode)}` },
+        { text: '↩️ 返回', callback_data: 'cancel_back' }
+      ]]
+    }
+  })
 }
 
 async function quickSchedule(bot, chatId) {
@@ -732,31 +782,7 @@ function registerHandlers(bot) {
     if (!isAdmin(msg)) return
     const limit = Math.max(1, Math.min(100, Number(match?.[1] || 15)))
     try {
-      const res = await bookingApi('GET', '/api/booked')
-      const slots = res.data?.slots || []
-      if (slots.length === 0) {
-        await bot.sendMessage(msg.chat.id, '📚 暂无历史预约记录')
-        return
-      }
-      const list = slots.slice()
-        .sort((a, b) => (parseSlotStartDateTimeSafe(b)?.getTime() || 0) - (parseSlotStartDateTimeSafe(a)?.getTime() || 0))
-        .slice(0, limit)
-      const buttons = await Promise.all(list.map(async d => {
-        const pc = await getPlatformConfig(d.platform)
-        const meta = pc.PLACE_MAP?.[d.place] || {}
-        const placeShort = (meta.short || d.place || '').trim()
-        const court = displayCourt(d)
-        const t = formatTimeDisplay(d.time || `${d.start}-${d.end}`)
-        const date = d.dateDisplay || d.date
-        const bell = d.reminderEnabled === false ? '🔕' : '🔔'
-        const fee = d.totalFee ? ` 💰${d.totalFee}` : ''
-        const info = `${bell} ${meta.emoji || '🎾'} ${placeShort} ${court} · ${date} ${t}${fee}`
-        return [{ text: info, callback_data: `try_del_${slotToken(d.ucode)}` }]
-      }))
-      await bot.sendMessage(msg.chat.id,
-        `📚 预约记录（最近 ${list.length}/${slots.length} 条）\n━━━━━━━━━━━━━━`,
-        { reply_markup: { inline_keyboard: buttons } }
-      )
+      await sendFutureBooked(bot, msg.chat.id, limit)
     } catch (e) {
       await bot.sendMessage(msg.chat.id, `❌ 获取预约记录失败: ${e.message}`)
     }
@@ -1351,6 +1377,61 @@ function registerHandlers(bot) {
       return
     }
   
+    // --- 官网真取消（江户川）：出确认卡 ---
+    if (data.startsWith('cancel_site_')) {
+      const token = data.replace('cancel_site_', '')
+      await bot.answerCallbackQuery(query.id, { text: '🚫 加载中' })
+      try {
+        const res = await bookingApi('GET', '/api/booked/schedule')
+        const record = (res.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
+        if (!record) {
+          await bot.sendMessage(chatId, '⚠️ 该预约已不在未来列表中（可能已开始或已取消）')
+          return
+        }
+        if (record.platform !== 'edogawa') {
+          await bot.sendMessage(chatId, '⚠️ 仅江户川预约支持在线取消')
+          return
+        }
+        await sendCancelConfirmCard(bot, chatId, record)
+      } catch (e) {
+        await bot.sendMessage(chatId, `❌ 加载取消确认失败: ${e.message}`)
+      }
+      return
+    }
+
+    // --- 取消确认卡：返回（删卡，不执行任何取消） ---
+    if (data === 'cancel_back') {
+      await bot.answerCallbackQuery(query.id, { text: '已返回，未取消' })
+      try { await bot.deleteMessage(chatId, query.message.message_id) } catch (e) { /* 删不掉就算了 */ }
+      return
+    }
+
+    // --- 官网真取消：确认执行（只有这条回调会真提交取消） ---
+    if (data.startsWith('cancel_go_')) {
+      const token = data.replace('cancel_go_', '')
+      await bot.answerCallbackQuery(query.id, { text: '🚫 正在向官网提交取消…' })
+      try {
+        const res = await bookingApi('POST', '/api/booked/cancel', { uid: token })
+        const ok = !!res.data?.success
+        const msg = res.data?.message || (ok ? '已取消' : '取消失败')
+        const newText = ok
+          ? `🚫 *已取消预约*\n━━━━━━━━━━━━━━\n${msg}`
+          : `❌ *取消未成功*\n━━━━━━━━━━━━━━\n${msg}`
+        try {
+          await bot.editMessageText(newText, {
+            chat_id: chatId,
+            message_id: query.message.message_id,
+            parse_mode: 'Markdown'
+          })
+        } catch (e) {
+          await bot.sendMessage(chatId, newText, { parse_mode: 'Markdown' })
+        }
+      } catch (e) {
+        await bot.sendMessage(chatId, `❌ 取消请求失败: ${e.message}`)
+      }
+      return
+    }
+
     // --- Disable reminder ---
     if (data.startsWith('del_booked_')) {
       const key = data.replace('del_booked_', '')
