@@ -250,8 +250,9 @@ class EdogawaAdapter {
   }
 
   // 放号窗口批量抢场（ADDITIVE）：单会话内按优先级逐批抢（每批 1 个时段，一次申请）。
-  async bookPrepared(prepared, slots, platformConfig) {
-    return bookBatchesWithPreparedSession(this, prepared, slots, platformConfig)
+  // opts.serveInsert（PR #51）：批次间隙插入单条的服务钩子，透传给批量循环。
+  async bookPrepared(prepared, slots, platformConfig, opts) {
+    return bookBatchesWithPreparedSession(this, prepared, slots, platformConfig, opts)
   }
 
   // 官网预约取消（纯 HTTP，按次登录）：在官网列表定位记录对应的条目，

@@ -1366,8 +1366,11 @@ async function dismissErrorModal(page, attempt) {
  * 循环结束恢复预热时设定的停顿区间。2 秒重试间隔保留（等开门的轮询节拍）。
  * 返回 { success（至少一个时段成功）, results: [{ slot, success, message, fee }], message }。
  * 注意：同一申请的费用合计只记在该批第一个约到的时段上，避免汇总时重复计算。
+ * opts.serveInsert（PR #51）：每批之间调用一次的插入服务钩子——入参是
+ * bookWithSession（用当前会话订一笔单条），返回 { uid, success, message,
+ * fee } 或 null（无排队单条）；钩子抛错不中断整轮。
  */
-async function bookBatchesWithPreparedSession(adapter, prepared, slots, platformConfig) {
+async function bookBatchesWithPreparedSession(adapter, prepared, slots, platformConfig, opts = {}) {
   const { homeUrl, deadlineMs, timeUrl: preparedTimeUrl, parkedTarget } = prepared
   const deadline = deadlineMs || (Date.now() + 10 * 60 * 1000)
   const openMs = getReleaseOpenMs(platformConfig)
@@ -1407,6 +1410,21 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
       throw e
     }
   }
+  // PR #51 插入单条（开抢进行中用户手点的单条预约）：booking-service 经
+  // opts.serveInsert 把队列交给本循环——每批之间取走一笔，用同一常驻会话
+  // （当前 page/req，不新登录、不踢会话）按单批语义顺手订掉，结果由钩子
+  // 回给挂起的 HTTP 请求。插入订成的 uid 记入 insertedBooked：批次轮到
+  // 同一目标时跳过并记成功（monitor 侧按 PR #50 口径标「已订成」出名单，
+  // 本层只负责在 results 里如实给成功，不重复下单）。
+  // opts.bookBatchFn 仅供单测注入，生产不传（默认 bookOneBatch）。
+  const bookBatchFn = opts.bookBatchFn || bookOneBatch
+  const insertedBooked = new Map() // uid -> { message, fee }
+  const bookWithSession = async (slot) => {
+    const ir = await bookBatchFn(page, req, adapter, [slot], platformConfig, deadline, openMs, { ensurePage })
+    const okIns = (ir.booked || []).some(x => x.uid === slot.uid)
+    if (page) await page.goto(homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+    return { success: okIns, message: ir.message, fee: okIns ? (ir.fee || null) : null }
+  }
   console.log(`[edogawa] 预热单会话顺序抢开始：${slots.length} 个目标 → ${batches.length} 批（每批最多 ${BATCH_SLOTS_PER_APPLICATION} 个），截止 ${new Date(deadline).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false })} JST`)
   try {
     // 快路径：抢场循环内人效停顿置 0（humanPause/humanPauseAfterInput 均为 0ms）
@@ -1417,7 +1435,13 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
         deadlineHit = true
         for (let bj = bi; bj < batches.length; bj++) {
           for (const s of batches[bj]) {
-            results.push({ slot: s, success: false, message: '已到截止时间，未开抢' })
+            // 已被插入单条订成的目标即使没轮到也记成功，不标未开抢
+            if (insertedBooked.has(s.uid)) {
+              const ins = insertedBooked.get(s.uid)
+              results.push({ slot: s, success: true, message: ins.message, fee: ins.fee || null })
+            } else {
+              results.push({ slot: s, success: false, message: '已到截止时间，未开抢' })
+            }
           }
         }
         break
@@ -1434,21 +1458,30 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
         batchOpts = { ensurePage, presetTimeUrl: preparedTimeUrl }
       }
       const batchStartedAt = Date.now()
-      const r = await bookOneBatch(page, req, adapter, batch, platformConfig, deadline, openMs, batchOpts)
-      const bookedUids = new Set((r.booked || []).map(s => s.uid))
-      const droppedMap = new Map((r.dropped || []).map(d => [d.slot.uid, d.reason]))
-      let feeGiven = false
-      for (const s of batch) {
-        if (bookedUids.has(s.uid)) {
-          const fee = !feeGiven ? (r.fee || null) : null
-          feeGiven = true
-          results.push({ slot: s, success: true, message: r.message, fee })
-          // 放号日里程碑（PR #30 打点，PR #31 短句）：逐目标一行结果（批内多目标共用本批耗时）
-          console.log(`[放号] 抢 ✓ ${msLabel(s)} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
-        } else {
-          const reason = droppedMap.get(s.uid) || r.message
-          results.push({ slot: s, success: false, message: reason, fee: null })
-          console.log(`[放号] 抢 ✗ ${msLabel(s)} ${reason} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
+      if (batch.length === 1 && insertedBooked.has(batch[0].uid)) {
+        // 该目标已被插入单条用同一会话订成：跳过、不重复下单，记成功
+        // （monitor 侧按 PR #50 口径标「已订成」即时出名单，本层不重复处理）
+        const s = batch[0]
+        const ins = insertedBooked.get(s.uid)
+        results.push({ slot: s, success: true, message: ins.message, fee: ins.fee || null })
+        console.log(`[放号] 抢 ✓ ${msLabel(s)} 插入单条已订成`)
+      } else {
+        const r = await bookBatchFn(page, req, adapter, batch, platformConfig, deadline, openMs, batchOpts)
+        const bookedUids = new Set((r.booked || []).map(s => s.uid))
+        const droppedMap = new Map((r.dropped || []).map(d => [d.slot.uid, d.reason]))
+        let feeGiven = false
+        for (const s of batch) {
+          if (bookedUids.has(s.uid)) {
+            const fee = !feeGiven ? (r.fee || null) : null
+            feeGiven = true
+            results.push({ slot: s, success: true, message: r.message, fee })
+            // 放号日里程碑（PR #30 打点，PR #31 短句）：逐目标一行结果（批内多目标共用本批耗时）
+            console.log(`[放号] 抢 ✓ ${msLabel(s)} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
+          } else {
+            const reason = droppedMap.get(s.uid) || r.message
+            results.push({ slot: s, success: false, message: reason, fee: null })
+            console.log(`[放号] 抢 ✗ ${msLabel(s)} ${reason} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
+          }
         }
       }
       // 回到 Home 再抢下一批：预约完成后站点不接受直接进设施选择页
@@ -1457,13 +1490,33 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
       // 被拒时再从 Home 重走完整导航链（见 getBatchTimePageUrl）。
       // HTTP 形态且全程未拉起浏览器时 page 为 null，无页可回，跳过。
       if (page) await page.goto(homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+      // PR #51：批次间隙服务一笔排队中的插入单条（用同一常驻会话顺手订，
+      // 不新登录）。只在截止前服务；没轮到的由 booking-service 在批次
+      // 收尾时走日常路径订掉。插入成败不影响批次继续。
+      if (typeof opts.serveInsert === 'function' && Date.now() < deadline) {
+        try {
+          const served = await opts.serveInsert(bookWithSession)
+          if (served && served.success && served.uid) {
+            insertedBooked.set(served.uid, { message: served.message, fee: served.fee || null })
+          }
+        } catch (e) {
+          console.log(`[edogawa] 插入单条服务异常（不影响开抢）: ${e.message}`)
+        }
+      }
     }
   } catch (e) {
     console.log(`[edogawa] 预热顺序抢异常:`, e.message)
-    // 已产生的 results 保留；未处理的批次补记失败
+    // 已产生的 results 保留；未处理的批次补记失败（已被插入单条订成的
+    // 仍记成功，官网已有其预约，不能报失败误导 monitor 出名单口径）
     const doneUids = new Set(results.map(r => r.slot.uid))
     for (const s of slots) {
-      if (!doneUids.has(s.uid)) results.push({ slot: s, success: false, message: `顺序抢异常：${e.message}` })
+      if (doneUids.has(s.uid)) continue
+      if (insertedBooked.has(s.uid)) {
+        const ins = insertedBooked.get(s.uid)
+        results.push({ slot: s, success: true, message: ins.message, fee: ins.fee || null })
+      } else {
+        results.push({ slot: s, success: false, message: `顺序抢异常：${e.message}` })
+      }
     }
   } finally {
     // 整轮收尾（PR #32）：默认不销毁停靠会话——teardownPreparedRun 把它
