@@ -567,29 +567,56 @@ async function buildFutureBookedButtons(list) {
   return { buttons: rows, included }
 }
 
-// 未来预订全量显示（PR #44 起去掉原先写死的 12 条上限——第 13 条曾被
-// 静默截断、无入口可达）；唯一的截断只来自 Telegram 按钮上限（按整组，
-// 在 buildFutureBookedButtons 内处理并在此注明未显示条数）。/booked 带
-// 数字参数时按用户显式指定的条数截断。
-async function sendFutureBooked(bot, chatId, limit = Infinity) {
+// 预约记录视图组装（正文 + 按钮）：新消息发送（sendFutureBooked）与
+// PR #46 的原地重渲染（renderFutureBookedInPlace）共用，保证两处口径
+// 完全一致。notice 非空时作为说明区首行（如取消结果回写）。
+// 无未来预订时返回 null（由调用方决定发/改成什么文案）。
+async function buildFutureBookedView(limit = Infinity, notice = '') {
   const res = await bookingApi('GET', '/api/booked/schedule')
   const slots = res.data?.slots || []
-  if (slots.length === 0) {
-    await bot.sendMessage(chatId, '📚 暂无未来预约记录')
-    return
-  }
+  if (slots.length === 0) return null
   const list = slots.slice(0, limit)
   const { buttons, included } = await buildFutureBookedButtons(list)
   const shown = list.slice(0, included)
   const hasEdo = shown.some(d => d.platform === 'edogawa')
   const notes = []
+  if (notice) notes.push(notice)
   if (hasEdo) notes.push('江户川的预约可点「🚫 取消预约」在官网真取消')
   notes.push('🔔/🔕 为提醒状态，点按删除本地记录（会二次确认）')
   if (included < list.length) notes.push(`…另有 ${list.length - included} 条未显示`)
-  await bot.sendMessage(chatId,
-    `📚 预约记录（未来 ${included}/${slots.length} 条）\n━━━━━━━━━━━━━━\n${notes.join('\n')}`,
-    { reply_markup: { inline_keyboard: buttons } }
-  )
+  const text = `📚 预约记录（未来 ${included}/${slots.length} 条）\n━━━━━━━━━━━━━━\n${notes.join('\n')}`
+  return { text, buttons, included, total: slots.length }
+}
+
+// 未来预订全量显示（PR #44 起去掉原先写死的 12 条上限——第 13 条曾被
+// 静默截断、无入口可达）；唯一的截断只来自 Telegram 按钮上限（按整组，
+// 在 buildFutureBookedButtons 内处理并在此注明未显示条数）。/booked 带
+// 数字参数时按用户显式指定的条数截断。
+async function sendFutureBooked(bot, chatId, limit = Infinity) {
+  const view = await buildFutureBookedView(limit)
+  if (!view) {
+    await bot.sendMessage(chatId, '📚 暂无未来预约记录')
+    return
+  }
+  await bot.sendMessage(chatId, view.text, { reply_markup: { inline_keyboard: view.buttons } })
+}
+
+// 把指定消息原地重渲染为预约记录列表（PR #46：取消确认卡的「返回」与
+// 执行收尾共用——按当前数据重渲染，含分组与分隔行布局）。
+async function renderFutureBookedInPlace(bot, chatId, messageId, notice = '') {
+  const view = await buildFutureBookedView(Infinity, notice)
+  if (!view) {
+    await bot.editMessageText(notice ? `${notice}\n📚 暂无未来预约记录` : '📚 暂无未来预约记录', {
+      chat_id: chatId,
+      message_id: messageId
+    })
+    return
+  }
+  await bot.editMessageText(view.text, {
+    chat_id: chatId,
+    message_id: messageId,
+    reply_markup: { inline_keyboard: view.buttons }
+  })
 }
 
 async function quickBooked(bot, chatId) {
@@ -607,9 +634,22 @@ function recordWindowMinutes(d) {
   return { start: Number(m[1]) * 60 + Number(m[2]), end: Number(m[3]) * 60 + Number(m[4]) }
 }
 
-// 取消确认卡：场馆/日期/时间/金额 + 不可逆提示；同日同时段对得上 Tennis
-// Bear 未来活动时多一行提醒（monitor /api/bear-day 拿不到就跳过，不阻断）。
-async function sendCancelConfirmCard(bot, chatId, record) {
+// PR #46 取消确认交互改版（用户实测痛点）：Telegram 没有带按钮的模态
+// 弹窗，所以不用新消息确认卡，改「原地变身」——点 🚫 后把预约记录消息
+// 本身编辑成确认卡，手指在哪确认就在哪，不用滑到聊天底部；点确认的
+// 瞬间先回 toast 并把卡片改成「⏳ 正在取消」处理中状态（摘掉按钮防重复
+// 点），不再出现点了没反应的空窗。
+// inplaceCancelCards 登记被变身成确认卡的消息（key=`chatId:messageId`
+// → token）：cancel_back / cancel_go_ 据此区分原地卡与兜底新消息卡。
+// 进程内存态，重启即失——丢失时两个回调自动退回旧行为（删卡 / 卡内
+// 回写结果），流程不断。cancelInFlight 防同一条的确认被重复触发提交。
+const inplaceCancelCards = new Map()
+const cancelInFlight = new Set()
+
+// 取消确认卡内容（文案 + 按钮）：新消息发送与原地变身共用。场馆/日期/
+// 时间/金额 + 不可逆提示；同日同时段对得上 Tennis Bear 未来活动时多一
+// 行提醒（monitor /api/bear-day 拿不到就跳过，不阻断）。
+async function buildCancelConfirmCard(record) {
   const pc = await getPlatformConfig(record.platform)
   let bearNote = ''
   try {
@@ -624,14 +664,22 @@ async function sendCancelConfirmCard(bot, chatId, record) {
     `🚫 *确认取消预约？*\n━━━━━━━━━━━━━━\n` +
     `${formatSlotText(record, pc, { style: 'detail', showFee: true })}\n\n` +
     `⚠️ 取消后立即释放、不可恢复${bearNote}`
-  await bot.sendMessage(chatId, text, {
-    parse_mode: 'Markdown',
-    reply_markup: {
+  return {
+    text,
+    replyMarkup: {
       inline_keyboard: [[
         { text: '✅ 确认取消', callback_data: `cancel_go_${slotToken(record.ucode)}` },
         { text: '↩️ 返回', callback_data: 'cancel_back' }
       ]]
     }
+  }
+}
+
+async function sendCancelConfirmCard(bot, chatId, record) {
+  const card = await buildCancelConfirmCard(record)
+  await bot.sendMessage(chatId, card.text, {
+    parse_mode: 'Markdown',
+    reply_markup: card.replyMarkup
   })
 }
 
@@ -1473,7 +1521,7 @@ function registerHandlers(bot) {
       return
     }
   
-    // --- 官网真取消（江户川）：出确认卡 ---
+    // --- 官网真取消（江户川）：出确认卡（PR #46 原地变身优先） ---
     if (data.startsWith('cancel_site_')) {
       const token = data.replace('cancel_site_', '')
       await bot.answerCallbackQuery(query.id, { text: '🚫 加载中' })
@@ -1488,16 +1536,50 @@ function registerHandlers(bot) {
           await bot.sendMessage(chatId, '⚠️ 仅江户川预约支持在线取消')
           return
         }
-        await sendCancelConfirmCard(bot, chatId, record)
+        // 首选原地变身：把用户刚点的这条列表消息本身编辑成确认卡，
+        // 确认按钮就在手指底下；编辑失败（如消息超出可编辑时限）才
+        // 回退到旧行为——另发一条新消息确认卡。
+        let transformed = false
+        const msgId = query.message?.message_id
+        if (msgId) {
+          try {
+            const card = await buildCancelConfirmCard(record)
+            await bot.editMessageText(card.text, {
+              chat_id: chatId,
+              message_id: msgId,
+              parse_mode: 'Markdown',
+              reply_markup: card.replyMarkup
+            })
+            inplaceCancelCards.set(`${chatId}:${msgId}`, token)
+            transformed = true
+          } catch (e) {
+            console.warn('[cancel_site] 原地变身失败，回退新消息确认卡:', e.message)
+          }
+        }
+        if (!transformed) await sendCancelConfirmCard(bot, chatId, record)
       } catch (e) {
         await bot.sendMessage(chatId, `❌ 加载取消确认失败: ${e.message}`)
       }
       return
     }
 
-    // --- 取消确认卡：返回（删卡，不执行任何取消） ---
+    // --- 取消确认卡：返回（不执行任何取消） ---
     if (data === 'cancel_back') {
       await bot.answerCallbackQuery(query.id, { text: '已返回，未取消' })
+      const key = `${chatId}:${query.message?.message_id}`
+      if (inplaceCancelCards.has(key)) {
+        // 原地卡：把消息编辑回预约记录列表（按当前数据重渲染）
+        inplaceCancelCards.delete(key)
+        try {
+          await renderFutureBookedInPlace(bot, chatId, query.message.message_id)
+        } catch (e) {
+          console.warn('[cancel_back] 原地恢复列表失败，回退删卡+新发列表:', e.message)
+          try { await bot.deleteMessage(chatId, query.message.message_id) } catch (e2) { /* 删不掉就算了 */ }
+          try { await sendFutureBooked(bot, chatId) } catch (e2) { /* 列表也发不出就作罢 */ }
+        }
+        return
+      }
+      // 兜底新消息卡：沿用旧行为（删卡）
       try { await bot.deleteMessage(chatId, query.message.message_id) } catch (e) { /* 删不掉就算了 */ }
       return
     }
@@ -1505,25 +1587,96 @@ function registerHandlers(bot) {
     // --- 官网真取消：确认执行（只有这条回调会真提交取消） ---
     if (data.startsWith('cancel_go_')) {
       const token = data.replace('cancel_go_', '')
-      await bot.answerCallbackQuery(query.id, { text: '🚫 正在向官网提交取消…' })
+      // 同一条正在执行中：重复点击只回一句提示，绝不重复提交
+      if (cancelInFlight.has(token)) {
+        await bot.answerCallbackQuery(query.id, { text: '⏳ 正在取消中，请稍候' })
+        return
+      }
+      cancelInFlight.add(token)
+      const msgId = query.message?.message_id
+      const cardKey = `${chatId}:${msgId}`
+      const inPlace = inplaceCancelCards.has(cardKey)
       try {
+        // 即时反馈（PR #46）：先 toast，再把卡片改成处理中状态并摘掉
+        // 按钮——取消要跑数秒（登录→定位→提交→回读），期间不再空白。
+        await bot.answerCallbackQuery(query.id, { text: '⏳ 正在向官网取消…' })
+        // 场次短标签（处理中/结果文案用）；取不到不阻断取消本身
+        let label = ''
+        try {
+          const sres = await bookingApi('GET', '/api/booked/schedule')
+          const rec = (sres.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
+          if (rec) label = shortRecordTag(rec)
+        } catch (e) { /* 标签缺失不阻断 */ }
+        const labelText = label ? `：${label}` : ''
+        try {
+          await bot.editMessageText(`⏳ 正在取消${labelText}…`, {
+            chat_id: chatId,
+            message_id: msgId
+          })
+        } catch (e) { /* 处理中状态编辑失败不阻断，继续执行取消 */ }
         const res = await bookingApi('POST', '/api/booked/cancel', { uid: token })
         const ok = !!res.data?.success
         const msg = res.data?.message || (ok ? '已取消' : '取消失败')
-        const newText = ok
-          ? `🚫 *已取消预约*\n━━━━━━━━━━━━━━\n${msg}`
-          : `❌ *取消未成功*\n━━━━━━━━━━━━━━\n${msg}`
-        try {
-          await bot.editMessageText(newText, {
-            chat_id: chatId,
-            message_id: query.message.message_id,
-            parse_mode: 'Markdown'
-          })
-        } catch (e) {
-          await bot.sendMessage(chatId, newText, { parse_mode: 'Markdown' })
+        if (ok) {
+          inplaceCancelCards.delete(cardKey)
+          // 完成 toast 尽力而为（同一 query 的二次应答可能被 Telegram
+          // 拒绝，失败无妨——列表里的结果行才是必达反馈）
+          try { await bot.answerCallbackQuery(query.id, { text: `✅ 已取消${labelText}` }) } catch (e) { /* 二次应答被拒则忽略 */ }
+          if (inPlace) {
+            // 原地卡：编辑回刷新后的列表（该条已消失），结果写在说明区首行
+            try {
+              await renderFutureBookedInPlace(bot, chatId, msgId, `✅ 已取消${labelText}`)
+            } catch (e) {
+              await sendFutureBooked(bot, chatId)
+            }
+          } else {
+            const newText = `🚫 *已取消预约*\n━━━━━━━━━━━━━━\n${msg}`
+            try {
+              await bot.editMessageText(newText, {
+                chat_id: chatId,
+                message_id: msgId,
+                parse_mode: 'Markdown'
+              })
+            } catch (e) {
+              await bot.sendMessage(chatId, newText, { parse_mode: 'Markdown' })
+            }
+          }
+        } else {
+          // 失败：show_alert 是 Telegram 唯一的真弹窗，用在最该被看见的
+          // 失败上（同样尽力而为，二次应答被拒时列表里的结果行必达）
+          try { await bot.answerCallbackQuery(query.id, { text: `❌ 取消未成功：${msg}`.slice(0, 200), show_alert: true }) } catch (e) { /* 二次应答被拒则忽略 */ }
+          if (inPlace) {
+            inplaceCancelCards.delete(cardKey)
+            try {
+              await renderFutureBookedInPlace(bot, chatId, msgId, `❌ 取消未成功：${msg}`)
+            } catch (e) {
+              await sendFutureBooked(bot, chatId)
+            }
+          } else {
+            const newText = `❌ *取消未成功*\n━━━━━━━━━━━━━━\n${msg}`
+            try {
+              await bot.editMessageText(newText, {
+                chat_id: chatId,
+                message_id: msgId,
+                parse_mode: 'Markdown'
+              })
+            } catch (e) {
+              await bot.sendMessage(chatId, newText, { parse_mode: 'Markdown' })
+            }
+          }
         }
       } catch (e) {
-        await bot.sendMessage(chatId, `❌ 取消请求失败: ${e.message}`)
+        try { await bot.answerCallbackQuery(query.id, { text: `❌ 取消请求失败：${e.message}`.slice(0, 200), show_alert: true }) } catch (e2) { /* 二次应答被拒则忽略 */ }
+        if (inPlace) {
+          inplaceCancelCards.delete(cardKey)
+          try {
+            await renderFutureBookedInPlace(bot, chatId, msgId, `❌ 取消请求失败：${e.message}`)
+          } catch (e2) { /* 列表也恢复不了就作罢，alert 已尽力 */ }
+        } else {
+          await bot.sendMessage(chatId, `❌ 取消请求失败: ${e.message}`)
+        }
+      } finally {
+        cancelInFlight.delete(token)
       }
       return
     }
