@@ -504,7 +504,11 @@ async function quickStatus(bot, chatId) {
 // - 每 3 条信息行后插入一行取消按钮：该组内江户川条目的短标签
 //   「🚫 MM/DD 面」（回调仍是 cancel_site_ 官网真取消确认卡流程）；组内
 //   无江户川则不插行。市川条目只出现在信息行里。
-// - 条目多时按整组截断（Telegram 按钮上限），取消按钮永不指向未显示条目。
+// - PR #44：组与组之间再插入一行分隔行（惰性按钮，回调 noop_sep 静默
+//   无动作），让取消行与下一组信息行不贴在一起；首组前、末组后不加，
+//   组内无江户川（无取消行）的组同样参与分隔。
+// - 条目多时按整组截断（Telegram 按钮上限，分隔行计入按钮数预算），
+//   取消按钮永不指向未显示条目。
 // 短日期："12.03（木）" → "12/03（木）"；dateDisplay 缺失时由 ISO date 生成。
 function shortRecordDate(d) {
   const disp = d.dateDisplay || formatDateDisplayFromIso(d.date) || d.date || ''
@@ -529,8 +533,12 @@ function formatRecordButtonLabel(d, platformConfig) {
   return `${bell} ${meta.emoji || '🎾'} ${placeShort} ${court} · ${date} ${t}`
 }
 
-// 组装按钮：每 3 条一组（信息行全宽 + 组尾一行取消按钮）；按钮总数逼近
-// Telegram 上限时按整组截断，被截条数由调用方在正文说明。
+// 组间分隔行标签（纯视觉分隔，回调 noop_sep 静默无动作）
+const RECORD_GROUP_SEPARATOR = '┄┄┄┄┄┄'
+
+// 组装按钮：每 3 条一组（信息行全宽 + 组尾一行取消按钮），组与组之间
+// 插入一行分隔行；按钮总数逼近 Telegram 上限时按整组截断（分隔行计入
+// 预算），被截条数由调用方在正文说明。
 async function buildFutureBookedButtons(list) {
   const rows = []
   let included = 0
@@ -548,15 +556,22 @@ async function buildFutureBookedButtons(list) {
     }
     if (cancelBtns.length) groupRows.push(cancelBtns)
     const groupBtns = groupRows.reduce((n, r) => n + r.length, 0)
-    if (included > 0 && btnCount + groupBtns > 96) break
+    // 非首组之前要加一行分隔行，分隔按钮同样计入 96 上限预算
+    const sepBtns = included > 0 ? 1 : 0
+    if (included > 0 && btnCount + sepBtns + groupBtns > 96) break
+    if (sepBtns) rows.push([{ text: RECORD_GROUP_SEPARATOR, callback_data: 'noop_sep' }])
     rows.push(...groupRows)
-    btnCount += groupBtns
+    btnCount += sepBtns + groupBtns
     included += group.length
   }
   return { buttons: rows, included }
 }
 
-async function sendFutureBooked(bot, chatId, limit) {
+// 未来预订全量显示（PR #44 起去掉原先写死的 12 条上限——第 13 条曾被
+// 静默截断、无入口可达）；唯一的截断只来自 Telegram 按钮上限（按整组，
+// 在 buildFutureBookedButtons 内处理并在此注明未显示条数）。/booked 带
+// 数字参数时按用户显式指定的条数截断。
+async function sendFutureBooked(bot, chatId, limit = Infinity) {
   const res = await bookingApi('GET', '/api/booked/schedule')
   const slots = res.data?.slots || []
   if (slots.length === 0) {
@@ -579,7 +594,7 @@ async function sendFutureBooked(bot, chatId, limit) {
 
 async function quickBooked(bot, chatId) {
   try {
-    await sendFutureBooked(bot, chatId, 12)
+    await sendFutureBooked(bot, chatId)
   } catch (e) {
     await bot.sendMessage(chatId, `❌ 获取预约记录失败: ${e.message}`)
   }
@@ -854,7 +869,8 @@ function registerHandlers(bot) {
   
   bot.onText(/\/booked(?: (\d+))?/, async (msg, match) => {
     if (!isAdmin(msg)) return
-    const limit = Math.max(1, Math.min(100, Number(match?.[1] || 15)))
+    // 不带参数 = 全量显示；带数字才按显式指定的条数截断
+    const limit = match?.[1] ? Math.max(1, Math.min(100, Number(match[1]))) : Infinity
     try {
       await sendFutureBooked(bot, msg.chat.id, limit)
     } catch (e) {
@@ -1254,6 +1270,12 @@ function registerHandlers(bot) {
     // --- Noop ---
     if (data === 'noop') {
       await bot.answerCallbackQuery(query.id, { text: 'ℹ️ 仅展示信息' })
+      return
+    }
+
+    // --- 预约记录组间分隔行（纯视觉，静默无动作） ---
+    if (data === 'noop_sep') {
+      await bot.answerCallbackQuery(query.id)
       return
     }
 
