@@ -836,25 +836,68 @@ async function quickReleasePool(bot, chatId) {
 }
 
 // 放号指定抢单（PR #34）：/targets 与面板「📋 指定名单」共用——查看当前指定名单
+// PR #50：每条指定带一个单条移除按钮（点即摘除入档，不加确认——窗口前可从
+// 池子重新指定，且移除有存档；与 PR #49 整表清空的行内确认相区别）。名单
+// 数据拉取与视图组装抽成下面的 fetchReleaseTargetsData /
+// buildReleaseTargetsView，rtg_rm_ 摘除后原地刷新同一条消息时复用。
 async function quickReleaseTargets(bot, chatId) {
   try {
-    const res = await monitorApi('GET', '/api/release/targets')
-    const d = res.data || {}
-    const targets = d.targets || []
-    const lines = targets.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${t.place || ''}${t.court || ''}`)
-    const poolText = d.pool
-      ? `候选池：${d.pool.count} 个（${fmtPoolAsOfText(d.pool.weekendAsOf, d.pool.weekdayAsOf, d.pool.generatedAt)}）`
-      : '候选池：尚未生成（扫描到下月格子后自动生成）'
-    // 名单已空但当月有存档 = 窗口已结束自动归档，如实说明（PR #40）
-    const archivedText = targets.length === 0 && d.archivedCount > 0
-      ? `\n📦 本月窗口已结束，名单已归档清空（存档 ${d.archivedCount} 条）`
-      : ''
-    await bot.sendMessage(chatId,
-      `🎯 *放号指定名单（${d.month || ''}）*\n━━━━━━━━━━━━━━\n已指定 ${targets.length} 个${targets.length ? `：\n${lines.join('\n')}` : '（一个都没指定，12:00 不会自动抢）'}${archivedText}\n${poolText}`,
-      { parse_mode: 'Markdown' })
+    const d = await fetchReleaseTargetsData()
+    const view = await buildReleaseTargetsView(d)
+    await bot.sendMessage(chatId, view.text, {
+      parse_mode: 'Markdown',
+      ...(view.keyboard.length ? { reply_markup: { inline_keyboard: view.keyboard } } : {})
+    })
   } catch (e) {
     await bot.sendMessage(chatId, `❌ 获取指定名单失败: ${e.message}`)
   }
+}
+
+// 指定名单数据（monitor GET /api/release/targets，全文唯一调用点）
+async function fetchReleaseTargetsData() {
+  const res = await monitorApi('GET', '/api/release/targets')
+  return res.data || {}
+}
+
+// 单条移除按钮标签：「✖ 01/16 谷河内 Ａ面 8-10」
+function formatTargetRemoveLabel(t, platformConfig) {
+  const meta = platformConfig.PLACE_MAP?.[t.place] || {}
+  const placeShort = (meta.short || t.place || '').trim()
+  const mmdd = t.date ? String(t.date).slice(5).replace('-', '/') : (t.dateDisplay || '')
+  const time = formatTimeDisplay(t.time || `${t.start || ''}-${t.end || ''}`)
+  return `✖ ${mmdd} ${placeShort}${displayCourt(t)} ${time}`.replace(/\s+/g, ' ').trim()
+}
+
+// 名单视图组装（正文 + 单条移除按钮键盘）：首次发送与摘除后刷新共用
+async function buildReleaseTargetsView(d) {
+  const targets = d.targets || []
+  const lines = targets.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${t.place || ''}${t.court || ''}`)
+  const poolText = d.pool
+    ? `候选池：${d.pool.count} 个（${fmtPoolAsOfText(d.pool.weekendAsOf, d.pool.weekdayAsOf, d.pool.generatedAt)}）`
+    : '候选池：尚未生成（扫描到下月格子后自动生成）'
+  // 名单已空但当月有存档 = 窗口已结束自动归档，如实说明（PR #40）
+  const archivedText = targets.length === 0 && d.archivedCount > 0
+    ? `\n📦 本月窗口已结束，名单已归档清空（存档 ${d.archivedCount} 条）`
+    : ''
+  // 本窗开抢进度（PR #50）：终局条目开抢时已即时出名单，进度取自当月存档的
+  // 结果标签计数（monitor grabProgress）；没有已处理条目时不显示这行
+  const gp = d.grabProgress || {}
+  const progressText = gp.processed > 0
+    ? `\n本窗已处理 ${gp.processed}（订成 ${gp.booked || 0} · 被抢走 ${gp.taken || 0} · 剔除 ${gp.dropped || 0}）`
+    : ''
+  const text = `🎯 *放号指定名单（${d.month || ''}）*\n━━━━━━━━━━━━━━\n已指定 ${targets.length} 个${targets.length ? `：\n${lines.join('\n')}` : '（一个都没指定，12:00 不会自动抢）'}${progressText}${archivedText}\n${poolText}`
+  const keyboard = []
+  if (targets.length) {
+    const cfgByPlatform = {}
+    for (const t of targets) {
+      const pn = t.platform || 'edogawa'
+      if (!(pn in cfgByPlatform)) {
+        try { cfgByPlatform[pn] = await getPlatformConfig(pn) } catch { cfgByPlatform[pn] = {} }
+      }
+      keyboard.push([{ text: formatTargetRemoveLabel(t, cfgByPlatform[pn]), callback_data: `rtg_rm_${slotToken(t.ucode)}` }])
+    }
+  }
+  return { text, keyboard }
 }
 
 // ========================
@@ -2051,6 +2094,37 @@ function registerHandlers(bot) {
         await bot.answerCallbackQuery(query.id, { text: '❌ 操作失败' })
       } finally {
         rtgClearInFlight.delete(flightKey)
+      }
+      return
+    }
+
+    // --- 放号指定抢单：名单视图单条移除（PR #50）---
+    // 点即摘除（无确认）：走 monitor 单条移除接口（移入存档，原因：手动移除，
+    // 与池子 🎯 切换同一移除语义，但不是切换——不在名单里只提示不反向添加）。
+    // 摘后重新拉取名单并原地刷新本条消息（条目消失、计数更新）。
+    // 必须排在通用 rtg_ 切换分支之前拦截（rtg_rm_ 也以 rtg_ 开头）。
+    if (data.startsWith('rtg_rm_')) {
+      const token = data.replace('rtg_rm_', '')
+      try {
+        const res = await monitorApi('POST', '/api/release/targets/remove', { id: token })
+        if (!res.data?.success) {
+          await bot.answerCallbackQuery(query.id, { text: '⚠️ 该条已不在名单里', show_alert: true })
+        } else {
+          await bot.answerCallbackQuery(query.id, { text: `✖ 已移除指定（剩余 ${res.data.count} 个）` })
+        }
+        try {
+          const view = await buildReleaseTargetsView(await fetchReleaseTargetsData())
+          await bot.editMessageText(view.text, {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id,
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard: view.keyboard }
+          })
+        } catch (e) {
+          console.warn('[rtg_rm] 刷新名单视图失败:', e.message)
+        }
+      } catch (e) {
+        await bot.answerCallbackQuery(query.id, { text: '❌ 操作失败' })
       }
       return
     }

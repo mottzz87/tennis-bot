@@ -12,10 +12,16 @@
  *   entry = slot 身份字段白名单 + addedAt。按放号月（YYYY-MM）标记，跨月自动失效：
  *   首次以新月份访问时，上月残留名单整批移入存档（原因=窗口结束自动归档、结果=未执行）。
  * - release-targets-archive.json：{ [month]: [archivedEntry] }
- *   archivedEntry = slot 身份字段 + removedAt + reason（+ result，仅窗口结束自动归档时带）。
- *   移除一律入档不丢弃：单条移除=手动移除、手动清空=手动清空、窗口结束=窗口结束自动归档。
+ *   archivedEntry = slot 身份字段 + removedAt + reason（+ result，开抢出名单/窗口结束归档时带）。
+ *   移除一律入档不丢弃：单条移除=手动移除、手动清空=手动清空、窗口结束=窗口结束自动归档、
+ *   开抢终局（订成/被抢走/复核剔除）=开抢结果出名单。
  *
- * 开抢结果标签（窗口结束归档时逐条标注）：已订成 / 失败 / 被 11:00 复核剔除 / 未执行。
+ * 名单语义（PR #50）：名单 = 「还没到手的待抢清单」。开抢出现终局即立刻出名单：
+ * 抢成→已订成、被别人抢走（业务终态）→已被抢走、开抢前复核剔除→被 11:00 复核剔除；
+ * 技术失败保留在名单，窗口结束归档时标 失败、从未轮到的标 未执行。
+ * 窗口结束归档只处理名单里剩下的条目，不会重复归档已出名单的条目。
+ *
+ * 开抢结果标签：已订成 / 已被抢走 / 失败 / 被 11:00 复核剔除 / 未执行。
  */
 const fs = require('fs')
 const path = require('path')
@@ -25,8 +31,10 @@ const { isWeekendOrHoliday, parseSlotDayKey, slotToken } = require('@tennis-bot/
 const REASON_MANUAL_REMOVE = '手动移除'
 const REASON_MANUAL_CLEAR = '手动清空'
 const REASON_WINDOW_END = '窗口结束自动归档'
+const REASON_GRAB_OUTCOME = '开抢结果出名单'
 
 const RESULT_BOOKED = '已订成'
+const RESULT_TAKEN = '已被抢走'
 const RESULT_FAILED = '失败'
 const RESULT_REVIEW_DROPPED = '被 11:00 复核剔除'
 const RESULT_NOT_EXECUTED = '未执行'
@@ -170,8 +178,11 @@ class ReleaseTargetStore {
     return { added: true, count: data.targets.length, targets: data.targets.slice() }
   }
 
-  // 单条移除 → 入档（默认原因：手动移除）。返回被移出的存档条目或 null
-  remove(month, ucode, reason = REASON_MANUAL_REMOVE) {
+  // 单条移除 → 入档（默认原因：手动移除）。传 result 时存档条目一并带开抢
+  // 结果标签（PR #50 开抢终局即时出名单走这里，reason=开抢结果出名单）。
+  // 名单里没有该条时返回 null 且不入档——窗口结束归档/重复调用不会重复归档。
+  // 返回被移出的存档条目或 null
+  remove(month, ucode, reason = REASON_MANUAL_REMOVE, result = undefined) {
     const data = this._ensureMonth(this._loadTargets(), month)
     const idx = data.targets.findIndex(t => t.ucode === ucode)
     if (idx < 0) {
@@ -180,6 +191,7 @@ class ReleaseTargetStore {
     }
     const [entry] = data.targets.splice(idx, 1)
     const archived = { ...pickSlotFields(entry), removedAt: this.now(), reason }
+    if (result != null) archived.result = result
     this._appendArchive(month, [archived])
     this._saveTargets(data)
     return archived
@@ -356,6 +368,22 @@ class ReleaseTargetStore {
     return null
   }
 
+  // 本窗开抢进度（PR #50）：当月存档里带终局结果标签的条数。手动移除/清空
+  // 不写 result、窗口结束只写 失败/未执行，所以按结果标签计数即本窗已处理量，
+  // 不会把别的操作混进来。/targets 视图展示用；全 0 时调用方不显示这行。
+  grabProgress(month) {
+    const progress = { processed: 0, booked: 0, taken: 0, dropped: 0 }
+    for (const e of this.getArchive(month)) {
+      if (!e || typeof e !== 'object') continue
+      if (e.result === RESULT_BOOKED) progress.booked += 1
+      else if (e.result === RESULT_TAKEN) progress.taken += 1
+      else if (e.result === RESULT_REVIEW_DROPPED) progress.dropped += 1
+      else continue
+      progress.processed += 1
+    }
+    return progress
+  }
+
   // 存档查看：传 month 返回该月数组；不传返回整份 { month: [...] }
   getArchive(month) {
     const archive = this._loadArchive()
@@ -373,7 +401,9 @@ module.exports = {
   REASON_MANUAL_REMOVE,
   REASON_MANUAL_CLEAR,
   REASON_WINDOW_END,
+  REASON_GRAB_OUTCOME,
   RESULT_BOOKED,
+  RESULT_TAKEN,
   RESULT_FAILED,
   RESULT_REVIEW_DROPPED,
   RESULT_NOT_EXECUTED

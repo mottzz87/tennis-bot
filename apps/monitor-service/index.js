@@ -26,6 +26,7 @@
  *   GET  /api/release/targets        放号指定名单 + 候选池状态（PR #34）
  *   POST /api/release/targets        { slot } 添加一条指定
  *   POST /api/release/targets/toggle { id }（ucode 或 slotToken，Telegram 🎯 按钮转发）
+ *   POST /api/release/targets/remove { id }（ucode 或 slotToken，名单视图单条移除，PR #50）
  *   POST /api/release/targets/clear  清空指定名单（移入存档）
  *   DELETE /api/release/targets/:ucode 移除一条指定（移入存档）
  *   GET  /api/release/targets/archive[?month=YYYY-MM] 移出存档
@@ -63,7 +64,8 @@ const { fetchBearDayBlocks } = require('./tennisbear')
 const { notifyBookingConfigReload } = require('./booking-notify')
 const {
   ReleaseTargetStore, buildCandidatePool, sortDesignatedTargets, resolveDesignatedGrabList,
-  RESULT_BOOKED, RESULT_FAILED, RESULT_REVIEW_DROPPED
+  REASON_GRAB_OUTCOME,
+  RESULT_BOOKED, RESULT_TAKEN, RESULT_FAILED, RESULT_REVIEW_DROPPED
 } = require('./release-targets')
 
 const DATA_DIR = process.env.MONITOR_DATA_DIR || path.resolve(__dirname, '../../data')
@@ -1579,6 +1581,22 @@ async function runParallelReleaseGrab(targets, name) {
   return results
 }
 
+// 开抢失败分类（PR #50，仅决定名单去留，不影响抢单本身）：
+// 「已被抢走」= 明确业务终态——官网业务拒绝（kind:'business'，或批量链的
+// 「官网业务拒绝」文案）、已被预约/满员类（与 edogawa booking.js 内既有
+// 业务失败正则同口径）。命中技术类文案（超时/断连/5xx/Busy，与并行抢的
+// 可重试正则同口径）一律不算被抢走。其余失败按技术失败处理：留在名单，
+// 窗口内既有重试节奏不变，窗口结束归档时标 失败。
+const GRAB_TAKEN_RE = /业务拒绝|已被预约|可能已被预约|未找到匹配的空闲时段|空きがありません|空きがない|満席|満員|予約可能な数量を超え/
+const GRAB_TECHNICAL_RE = /timeout|timed out|ECONN|EAI_AGAIN|socket hang up|Busy|50[0-9]/i
+function isGrabTakenFailure(r) {
+  if (!r || r.success) return false
+  if (r.kind === 'business') return true
+  const msg = String(r.message || '')
+  if (GRAB_TECHNICAL_RE.test(msg)) return false
+  return GRAB_TAKEN_RE.test(msg)
+}
+
 async function runReleaseGrab(name) {
   const st = runtime[name]
   const platformConfig = config.getPlatform(name)
@@ -1595,6 +1613,9 @@ async function runReleaseGrab(name) {
     const chatId = getPlatformChatId(name)
     // 指定抢单（PR #34）：开抢名单只来自指定名单（按日期/时间/场馆排序），
     // 自动挑选不再兜底——指定为空 → 不开抢，只发一条说明。
+    // outcomes 保留作内部记账：终局条目（订成/被抢走/复核剔除）由 PR #50
+    // 即时出名单并写存档结果，窗口结束归档只给名单里剩下的条目（技术失败/
+    // 未执行）取这里的标注，存档结果以出名单时写入的为准。
     const outcomes = new Map()
     releaseGrabOutcomes.set(name, outcomes)
     const designated = sortDesignatedTargets(
@@ -1629,6 +1650,9 @@ async function runReleaseGrab(name) {
       reviewDropped = resolved.dropped
       for (const t of reviewDropped) {
         outcomes.set(t.ucode, RESULT_REVIEW_DROPPED)
+        // PR #50：复核剔除是终局，立即出名单（存档标注 被 11:00 复核剔除），
+        // 不等窗口结束；窗口结束归档只处理名单里剩下的条目，不会重复归档。
+        releaseTargetStore.remove(releaseMonth, t.ucode, REASON_GRAB_OUTCOME, RESULT_REVIEW_DROPPED)
         console.log(`[放号抢] ${name} 指定目标已不在最新候选池，剔除：${milestoneSlotLabel(t)}`)
       }
       if (reviewDropped.length > 0) {
@@ -1637,10 +1661,12 @@ async function runReleaseGrab(name) {
     } else {
       console.log(`[放号抢] ${name} 无当日候选池可复核，按指定名单直接开抢（${targets.length} 个）`)
     }
-    // 跳过已自动预约成功的（重入/重启后防重复下单）；这类在归档时标 已订成
+    // 跳过已自动预约成功的（重入/重启后防重复下单）；已到手 = 终局，
+    // PR #50 起立即出名单（存档标注 已订成），不再等窗口结束归档标注
     targets = targets.filter(d => {
       if (autoBookedUIDs.has(d.uid)) {
         outcomes.set(d.ucode, RESULT_BOOKED)
+        releaseTargetStore.remove(releaseMonth, d.ucode, REASON_GRAB_OUTCOME, RESULT_BOOKED)
         return false
       }
       return true
@@ -1695,20 +1721,47 @@ async function runReleaseGrab(name) {
     releaseGrabbedDay.set(name, dayKey)
     const ok = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => r.success)
     const ng = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => !r.success)
-    // 开抢结果记入 outcomes，窗口结束归档时逐条标注（PR #34）
-    for (const { t } of ok) outcomes.set(t.ucode, RESULT_BOOKED)
-    for (const { t } of ng) outcomes.set(t.ucode, RESULT_FAILED)
+    // PR #50：终局即时出名单——成功→已订成、业务终态失败（被别人抢走）→
+    // 已被抢走，立刻从名单移除并写存档；技术失败只记 outcomes（失败），
+    // 条目保留在名单里，窗口结束归档时才出名单（未轮到的标 未执行）。
+    const taken = []
+    const failedKept = []
+    for (const { t } of ok) {
+      outcomes.set(t.ucode, RESULT_BOOKED)
+      releaseTargetStore.remove(releaseMonth, t.ucode, REASON_GRAB_OUTCOME, RESULT_BOOKED)
+    }
+    for (const { t, r } of ng) {
+      if (isGrabTakenFailure(r)) {
+        outcomes.set(t.ucode, RESULT_TAKEN)
+        releaseTargetStore.remove(releaseMonth, t.ucode, REASON_GRAB_OUTCOME, RESULT_TAKEN)
+        taken.push({ t, r })
+      } else {
+        outcomes.set(t.ucode, RESULT_FAILED)
+        failedKept.push({ t, r })
+      }
+    }
+    // 被抢走单独即时通知一条：窗口还开着，用户可从候选池补指定替代场
+    if (taken.length > 0) {
+      console.log(`[放号抢] ${name} ${taken.length} 个目标已被抢走，已出名单：${taken.map(({ t }) => milestoneSlotLabel(t)).join('、')}`)
+      if (b && chatId) {
+        const takenText = taken.map(({ t }) => formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })).join('\n\n')
+        try {
+          await b.sendMessage(chatId, `⚠️ *已被别人抢走*\n━━━━━━━━━━━━━━\n${takenText}\n\n已从指定名单移除，窗口内可从候选池补指定替代场。`, { parse_mode: 'Markdown' })
+        } catch (e) { console.log(`[放号抢] ${name} 被抢走通知发送失败:`, e.message) }
+      }
+    }
     if (b && chatId) {
       const okText = ok.map(({ t, r }) => formatSlotText(r.fee?.total != null ? { ...t, totalFee: r.fee.total } : t, getPlatformConfig(t.place), { style: 'detail' })).join('\n\n')
-      const ngText = ng.map(({ t, r }) => `${formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })}\n理由：${escapeMarkdown(String(r.message || '未知'))}`).join('\n\n')
+      const takenText = taken.map(({ t, r }) => `${formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })}\n理由：${escapeMarkdown(String(r.message || '未知'))}`).join('\n\n')
+      const ngText = failedKept.map(({ t, r }) => `${formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })}\n理由：${escapeMarkdown(String(r.message || '未知'))}`).join('\n\n')
       const droppedText = reviewDropped.length ? `\n\n🗑️ 复核剔除 ${reviewDropped.length} 个（已不在最新候选池）：${reviewDropped.map(t => milestoneSlotLabel(t)).join('、')}` : ''
-      const msg = `🎯 *放号开抢结果*\n━━━━━━━━━━━━━━\n✅ 成功 ${ok.length} 个\n${okText || '无'}${ng.length ? `\n\n❌ 失败 ${ng.length} 个\n${ngText}` : ''}${droppedText}`
+      const msg = `🎯 *放号开抢结果*\n━━━━━━━━━━━━━━\n✅ 成功 ${ok.length} 个\n${okText || '无'}${taken.length ? `\n\n⚠️ 已被抢走 ${taken.length} 个（已出名单）\n${takenText}` : ''}${failedKept.length ? `\n\n❌ 失败 ${failedKept.length} 个（技术失败，保留在名单）\n${ngText}` : ''}${droppedText}`
       try {
         for (const part of core.splitForTelegram(msg)) await b.sendMessage(chatId, part, { parse_mode: 'Markdown' })
       } catch (e) { console.log(`[放号抢] ${name} 结果消息发送失败:`, e.message) }
     }
-    console.log(`[放号抢] ${name} 结果：成功 ${ok.length}，失败 ${ng.length}`)
-    releaseMilestone(name, `开抢 结束 成功${ok.length} 失败${ng.length} ${formatDurationShort(Date.now() - grabStartedAt)}`)
+    console.log(`[放号抢] ${name} 结果：成功 ${ok.length}，被抢走 ${taken.length}，失败(留名单) ${failedKept.length}`)
+    releaseMilestone(name, `开抢 结束 成功${ok.length} 被抢${taken.length} 失败${failedKept.length} ${formatDurationShort(Date.now() - grabStartedAt)}`)
     setTimeout(() => scanPlatform(name, { forcePush: true }), 1000)
   } catch (e) {
     console.log(`[放号抢] ${name} 开抢异常:`, e.message)
@@ -2697,6 +2750,7 @@ const server = http.createServer(async (req, res) => {
         month,
         targets: releaseTargetStore.list(month),
         archivedCount: releaseTargetStore.getArchive(month).length,
+        grabProgress: releaseTargetStore.grabProgress(month),
         pool: pool ? {
           generatedAt: pool.generatedAt,
           count: (pool.slots || []).length,
@@ -2740,6 +2794,23 @@ const server = http.createServer(async (req, res) => {
       if (!result) return json(res, { success: false, message: '切换失败' }, 400)
       console.log(`[放号指定] 切换指定：${found.slot.date} ${found.slot.time || ''} ${found.slot.place || ''}${found.slot.court || ''} → ${result.designated ? '已指定' : '已取消'}（共 ${result.count} 个）`)
       return json(res, { success: true, designated: result.designated, count: result.count, slot: result.slot })
+    }
+
+    // POST /api/release/targets/remove body: { id }（id 为完整 ucode 或 slotToken；
+    // Telegram「📋 指定名单」单条移除按钮经 telegram-bot 转发，PR #50）。
+    // 与池子 🎯 切换同一移除语义（移入存档，原因：手动移除），但不是切换：
+    // 条目不在名单里 → 404，绝不反向添加。
+    if (req.method === 'POST' && pathname === '/api/release/targets/remove') {
+      const body = await parseBody(req).catch(() => null)
+      const id = body?.id || body?.ucode || body?.token
+      if (!id) return json(res, { success: false, message: '缺少 id' }, 400)
+      const month = getReleaseMonthPrefix()
+      const found = releaseTargetStore.findSlot(month, String(id))
+      if (!found || !found.designated) return json(res, { success: false, message: '指定名单中没有该条目' }, 404)
+      const removed = releaseTargetStore.remove(month, found.slot.ucode)
+      if (!removed) return json(res, { success: false, message: '指定名单中没有该条目' }, 404)
+      console.log(`[放号指定] 名单视图移除指定：${removed.date} ${removed.time || ''} ${removed.place || ''}${removed.court || ''}（已入档）`)
+      return json(res, { success: true, removed, count: releaseTargetStore.list(month).length })
     }
 
     // POST /api/release/targets/clear — 清空指定名单（全部移入存档，原因：手动清空）
