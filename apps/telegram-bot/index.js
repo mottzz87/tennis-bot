@@ -600,15 +600,41 @@ async function quickSchedule(bot, chatId) {
   }
 }
 
-// 放号指定抢单（PR #34）：/pool 与面板「🎯 次月抢场」共用——生成并推送候选池
+// epoch ms → JST HH:MM（候选池截至时间文案用）
+function fmtAsOfHHMM(ts) {
+  if (!ts) return ''
+  const d = new Date(Number(ts) + 9 * 3600 * 1000)
+  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
+}
+
+// 候选池截至文案（PR #40 分片版，与 monitor 口径一致）：两片时间一致 → 单个截至；
+// 不一致 → 分开标注（周末/祝日截至 X、工作日晚场截至 Y）。
+function fmtPoolAsOfText(weekendAsOf, weekdayAsOf, generatedAt) {
+  if (weekendAsOf && weekdayAsOf && weekendAsOf !== weekdayAsOf) {
+    return `周末/祝日截至 ${fmtAsOfHHMM(weekendAsOf)}、工作日晚场截至 ${fmtAsOfHHMM(weekdayAsOf)} 的扫描`
+  }
+  const t = weekendAsOf || weekdayAsOf || generatedAt
+  return t ? `截至 ${fmtAsOfHHMM(t)} 的扫描` : ''
+}
+
+// 放号指定抢单（PR #34；PR #40 改即时查看）：/pool 与面板「🎯 次月抢场」共用——
+// 查看已存候选池（池子由 monitor 定时扫描自动刷新，这里不触发任何扫描，
+// monitor 直接推送池子消息；空池时 monitor 已发原因说明，这里不再重复发）
 async function quickReleasePool(bot, chatId) {
   try {
-    const res = await monitorApi('POST', '/api/release/pool', {})
-    await bot.sendMessage(chatId, res.data?.success
-      ? '🎯 正在生成放号候选池，完成后会推送带 🎯 按钮的消息，点选你要抢的场次（12:00 只抢已指定的）。'
-      : `❌ 候选池生成未触发：${res.data?.message || '未知错误'}`)
+    const res = await monitorApi('POST', '/api/release/pool/view', {})
+    const d = res.data || {}
+    if (!d.success) {
+      await bot.sendMessage(chatId, `❌ 候选池打开失败：${d.message || '未知错误'}`)
+      return
+    }
+    if (!d.empty) {
+      const asOf = fmtPoolAsOfText(d.weekendAsOf, d.weekdayAsOf, d.generatedAt)
+      await bot.sendMessage(chatId,
+        `🎯 上面是候选池${asOf ? `（${asOf}）` : ''}，点 🎯 标记要抢的场次（12:00 只抢已指定的）。`)
+    }
   } catch (e) {
-    await bot.sendMessage(chatId, `❌ 候选池生成失败: ${e.message}`)
+    await bot.sendMessage(chatId, `❌ 候选池打开失败: ${e.message}`)
   }
 }
 
@@ -620,10 +646,14 @@ async function quickReleaseTargets(bot, chatId) {
     const targets = d.targets || []
     const lines = targets.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${t.place || ''}${t.court || ''}`)
     const poolText = d.pool
-      ? `候选池：${d.pool.count} 个`
-      : '候选池：尚未生成（发 /pool 生成）'
+      ? `候选池：${d.pool.count} 个（${fmtPoolAsOfText(d.pool.weekendAsOf, d.pool.weekdayAsOf, d.pool.generatedAt)}）`
+      : '候选池：尚未生成（扫描到下月格子后自动生成）'
+    // 名单已空但当月有存档 = 窗口已结束自动归档，如实说明（PR #40）
+    const archivedText = targets.length === 0 && d.archivedCount > 0
+      ? `\n📦 本月窗口已结束，名单已归档清空（存档 ${d.archivedCount} 条）`
+      : ''
     await bot.sendMessage(chatId,
-      `🎯 *放号指定名单（${d.month || ''}）*\n━━━━━━━━━━━━━━\n已指定 ${targets.length} 个${targets.length ? `：\n${lines.join('\n')}` : '（一个都没指定，12:00 不会自动抢）'}\n${poolText}`,
+      `🎯 *放号指定名单（${d.month || ''}）*\n━━━━━━━━━━━━━━\n已指定 ${targets.length} 个${targets.length ? `：\n${lines.join('\n')}` : '（一个都没指定，12:00 不会自动抢）'}${archivedText}\n${poolText}`,
       { parse_mode: 'Markdown' })
   } catch (e) {
     await bot.sendMessage(chatId, `❌ 获取指定名单失败: ${e.message}`)
@@ -726,7 +756,7 @@ function registerHandlers(bot) {
     await monitorApi('POST', '/api/run', { platforms })
   })
 
-  // 放号指定抢单（PR #34）：/pool 生成并推送候选池（带 🎯 指定按钮）；/targets 查看当前指定名单
+  // 放号指定抢单（PR #34）：/pool 即时查看已存候选池（带 🎯 指定按钮，PR #40）；/targets 查看当前指定名单
   // 与控制面板「🎯 次月抢场」/「📋 指定名单」共用同一函数（PR #35）
   bot.onText(/\/pool/, async (msg) => {
     if (!isAdmin(msg)) return
@@ -1140,7 +1170,7 @@ function registerHandlers(bot) {
     }
 
     if (data === 'quick_release_pool') {
-      await bot.answerCallbackQuery(query.id, { text: '🎯 正在生成候选池' })
+      await bot.answerCallbackQuery(query.id, { text: '🎯 正在打开候选池' })
       await quickReleasePool(bot, chatId)
       return
     }
@@ -1560,7 +1590,7 @@ function registerHandlers(bot) {
       try {
         const res = await monitorApi('POST', '/api/release/targets/toggle', { id: token })
         if (!res.data?.success) {
-          await bot.answerCallbackQuery(query.id, { text: '⚠️ 池子已过期，请发 /pool 重新生成' })
+          await bot.answerCallbackQuery(query.id, { text: '⚠️ 池子已更新，请发 /pool 重新打开' })
           return
         }
         const designated = res.data.designated

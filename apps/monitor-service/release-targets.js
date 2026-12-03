@@ -5,7 +5,10 @@
  * （自动挑选不再兜底，只作候选池展示参考）。
  *
  * 存储（monitor 的 DATA_DIR 下两个文件，同步 JSON，与 FileStorage 同风格）：
- * - release-targets.json：{ month, targets: [entry], pool: { month, generatedAt, slots } | null }
+ * - release-targets.json：{ month, targets: [entry], pool | null }
+ *   pool = { month, generatedAt, slots, pickedUcodes, monthSeen,
+ *            slices: { weekend: { refreshedAt, slots }, weekday: { refreshedAt, slots } } }
+ *   （PR #40 分片：周末/祝日片与工作日晚场片各带刷新时间；slots/generatedAt 为派生兼容字段）
  *   entry = slot 身份字段白名单 + addedAt。按放号月（YYYY-MM）标记，跨月自动失效：
  *   首次以新月份访问时，上月残留名单整批移入存档（原因=窗口结束自动归档、结果=未执行）。
  * - release-targets-archive.json：{ [month]: [archivedEntry] }
@@ -109,7 +112,7 @@ class ReleaseTargetStore {
     return {
       month: data.month || null,
       targets: Array.isArray(data.targets) ? data.targets : [],
-      pool: data.pool && typeof data.pool === 'object' ? data.pool : null
+      pool: data.pool && typeof data.pool === 'object' ? this._normalizePool(data.pool) : null
     }
   }
 
@@ -229,12 +232,105 @@ class ReleaseTargetStore {
     return entries
   }
 
-  setPool(month, slots) {
-    const data = this._ensureMonth(this._loadTargets(), month)
-    data.pool = {
+  // 池子分片（PR #40 定版）：按扫描覆盖域分两片，各带自己的 refreshedAt——
+  // weekend = 周末/祝日日，weekday = 工作日晚场日（goodDays 的两类来源）。
+  // pool.slots / pool.generatedAt 为派生兼容字段（slots = 两片拼接，
+  // generatedAt = 两片 refreshedAt 的较大值），旧读法（计数/复核/反查）不变。
+  _splitPoolSlices(slots) {
+    const weekend = []
+    const weekday = []
+    for (const s of slots || []) {
+      (isWeekendOrHoliday(s) ? weekend : weekday).push(s)
+    }
+    return { weekend, weekday }
+  }
+
+  _assemblePool(month, weekendSlice, weekdaySlice, pickedUcodes, monthSeen) {
+    const we = weekendSlice || { refreshedAt: null, slots: [] }
+    const wd = weekdaySlice || { refreshedAt: null, slots: [] }
+    return {
       month,
-      generatedAt: this.now(),
-      slots: (slots || []).map(pickSlotFields)
+      generatedAt: Math.max(we.refreshedAt || 0, wd.refreshedAt || 0) || null,
+      slots: [...(we.slots || []), ...(wd.slots || [])],
+      pickedUcodes: Array.isArray(pickedUcodes) ? pickedUcodes.slice() : [],
+      monthSeen: !!monthSeen,
+      slices: {
+        weekend: { refreshedAt: we.refreshedAt || null, slots: (we.slots || []).slice() },
+        weekday: { refreshedAt: wd.refreshedAt || null, slots: (wd.slots || []).slice() }
+      }
+    }
+  }
+
+  // 旧存盘（PR #34 形状，无 slices）归一化：整池按 generatedAt 视为两片同刻刷新。
+  _normalizePool(pool) {
+    if (!pool || typeof pool !== 'object' || pool.slices) return pool
+    const split = this._splitPoolSlices((Array.isArray(pool.slots) ? pool.slots : []).map(pickSlotFields))
+    return this._assemblePool(
+      pool.month,
+      { refreshedAt: pool.generatedAt || null, slots: split.weekend },
+      { refreshedAt: pool.generatedAt || null, slots: split.weekday },
+      pool.pickedUcodes,
+      pool.monthSeen
+    )
+  }
+
+  // 定向扫描/手动生成路径：定向扫描的计算域 = 整个池子域 → 两片齐换、同刻刷新。
+  // pickedUcodes = 自动挑选参考（⭐）的 ucode 列表。
+  // monthSeen：本月格子在官网是否已可见（展示空池原因用）；不传（null）则保留旧值。
+  setPool(month, slots, pickedUcodes = [], monthSeen = null) {
+    const data = this._ensureMonth(this._loadTargets(), month)
+    const split = this._splitPoolSlices((slots || []).map(pickSlotFields))
+    const at = this.now()
+    data.pool = this._assemblePool(
+      month,
+      { refreshedAt: at, slots: split.weekend },
+      { refreshedAt: at, slots: split.weekday },
+      pickedUcodes,
+      monthSeen == null ? !!(data.pool && data.pool.monthSeen) : monthSeen
+    )
+    this._saveTargets(data)
+    return data.pool
+  }
+
+  // 定时扫描搭车刷新（PR #40）：poolSlots 为本轮按 goodDays 口径算好的候选池
+  // （buildCandidatePool 的输出）。分片覆盖（用户定版）：
+  // - 全量轮（覆盖所有日子）：两片都替换、同刻刷新；
+  // - 周末限定轮（放号日 11:30–12:30）：只替换周末/祝日片；工作日晚场片冻结在
+  //   此前最后一轮全量/定向扫描的状态（内容与 refreshedAt 纹丝不动）。
+  // 明确否决：部分扫描整池替换（抹掉没扫到的片）、并集累加（被订走的场变幽灵残留）。
+  // ⭐ 同片纪律：周末轮只保留工作日片内的旧 ⭐，再并入本轮新 ⭐。
+  // 指定名单独立存于 targets，刷新永不触碰（已指定条目即使退出池子也保留指定，
+  // 由开抢前复核/归档处理）。monthSeen 同按片纪律：全量轮权威赋值，
+  // 周末轮只许 false→true（本轮没看平日，不能据此断言整月不可见）。
+  refreshPool(month, poolSlots, { weekendOnly = false, pickedUcodes = [], monthSeen = null } = {}) {
+    const data = this._ensureMonth(this._loadTargets(), month)
+    const old = data.pool && data.pool.month === month ? this._normalizePool(data.pool) : null
+    const split = this._splitPoolSlices((poolSlots || []).map(pickSlotFields))
+    const at = this.now()
+    let seen = monthSeen == null ? !!(old && old.monthSeen) : !!monthSeen
+    if (weekendOnly && old) {
+      const wdSlice = old.slices.weekday
+      const keptUcodes = new Set(wdSlice.slots.map(s => s.ucode))
+      const mergedPicked = [...new Set([
+        ...(Array.isArray(old.pickedUcodes) ? old.pickedUcodes : []).filter(u => keptUcodes.has(u)),
+        ...(Array.isArray(pickedUcodes) ? pickedUcodes : [])
+      ])]
+      if (old.monthSeen) seen = true
+      data.pool = this._assemblePool(
+        month,
+        { refreshedAt: at, slots: split.weekend },
+        wdSlice,
+        mergedPicked,
+        seen
+      )
+    } else {
+      data.pool = this._assemblePool(
+        month,
+        { refreshedAt: at, slots: split.weekend },
+        { refreshedAt: at, slots: split.weekday },
+        pickedUcodes,
+        seen
+      )
     }
     this._saveTargets(data)
     return data.pool

@@ -29,7 +29,8 @@
  *   POST /api/release/targets/clear  清空指定名单（移入存档）
  *   DELETE /api/release/targets/:ucode 移除一条指定（移入存档）
  *   GET  /api/release/targets/archive[?month=YYYY-MM] 移出存档
- *   POST /api/release/pool           { platform?, push? } 手动生成候选池并推送
+ *   POST /api/release/pool           { platform?, push? } 手动生成候选池并推送（诊断用，PR #40 起 Telegram 不再走这里）
+ *   POST /api/release/pool/view      { platform? } 即时查看已存候选池并推送（池子由定时扫描自动刷新，PR #40）
  *
  * 自身不执行任何 Playwright 预约操作
  * 不处理 Telegram 用户交互（由 telegram-bot 处理）
@@ -1329,11 +1330,48 @@ function selectReleaseTargets(slots, releaseMonth) {
 // ========================
 
 // 候选池构建 + 落盘（定向扫描与手动生成共用）：返回 { pool, picked }
-function buildAndStoreReleasePool(name, filtered, releaseMonth) {
+function buildAndStoreReleasePool(name, filtered, releaseMonth, enriched = null) {
   const pool = buildCandidatePool(filtered, releaseMonth)
-  releaseTargetStore.setPool(releaseMonth, pool)
   const picked = selectReleaseTargets(filtered, releaseMonth)
+  const monthSeen = enriched
+    ? enriched.some(d => String(d.date || '').startsWith(releaseMonth))
+    : null
+  releaseTargetStore.setPool(releaseMonth, pool, picked.map(d => d.ucode), monthSeen)
   return { pool, picked }
+}
+
+// 定时扫描搭车刷新候选池（PR #40）：每轮全量扫描成功后用本轮结果刷新已存池子，
+// 按钮只读存池即时展示，不再现扫（现扫与定时扫描近乎无缝衔接，必然频繁相撞）。
+// 口径与定向扫描完全一致（buildCandidatePool 的 goodDays + selectReleaseTargets 的 ⭐）；
+// 按片替换（周末限定轮只替周末片）；指定名单独立存储，刷新不冲指定。
+// 只许在扫描成功且通过暴跌防护的路径调用——失败/跳过轮次不刷新（PR #11 红线）。
+function refreshReleasePoolFromScan(name, filtered, enriched, weekendScan) {
+  const releaseMonth = getReleaseMonthPrefix()
+  const pool = buildCandidatePool(filtered, releaseMonth)
+  const picked = selectReleaseTargets(filtered, releaseMonth)
+  const monthSeen = (enriched || []).some(d => String(d.date || '').startsWith(releaseMonth))
+  const rec = releaseTargetStore.refreshPool(releaseMonth, pool, {
+    weekendOnly: !!weekendScan,
+    pickedUcodes: picked.map(d => d.ucode),
+    monthSeen
+  })
+  console.log(`[放号指定] ${name} 候选池随扫描刷新（${releaseMonth}）：${(rec.slots || []).length} 个候选（${weekendScan ? '仅周末片，工作日片冻结' : '双片全量'}）`)
+  return rec
+}
+
+// 池子截至时间文案（PR #40 分片版）：两片刷新时间一致 → 单个「截至 HH:MM」；
+// 不一致（如放号日周末片已刷到 12:05、工作日晚场片冻结在 11:00）→ 如实分开标注，
+// 不用一个总时间糊过去。返回括号内文案（不含括号本身），无时间 → ''。
+function fmtPoolAsOf(poolRec) {
+  const f = ts => {
+    const p = jstParts(ts)
+    return `${String(p.h).padStart(2, '0')}:${String(p.mi).padStart(2, '0')}`
+  }
+  const we = poolRec?.slices?.weekend?.refreshedAt
+  const wd = poolRec?.slices?.weekday?.refreshedAt
+  if (we && wd && we !== wd) return `周末/祝日截至 ${f(we)}、工作日晚场截至 ${f(wd)} 的扫描`
+  const t = we || wd || poolRec?.generatedAt
+  return t ? `截至 ${f(t)} 的扫描` : ''
 }
 
 // 候选池 Telegram 推送：头消息（规则+计数）→ 按日分组的 🎯 切换按钮 → 汇总（已指定 N 个 + 清空按钮）
@@ -1345,10 +1383,11 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
   const designated = releaseTargetStore.list(releaseMonth)
   const designatedUcodes = new Set(designated.map(d => d.ucode))
   const weCount = pool.filter(d => isWeekendOrHoliday(d)).length
+  const asOf = fmtPoolAsOf(releaseTargetStore.getPool(releaseMonth))
   try {
     await b.sendMessage(
       chatId,
-      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池共 ${pool.length} 个空位（周末/祝日 ${weCount} 个，平日 19 点档 ${pool.length - weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n⭐ = 按自动规则会选的（仅供参考）。当前已指定 ${designated.length} 个。`,
+      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位（周末/祝日 ${weCount} 个，平日 19 点档 ${pool.length - weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n⭐ = 按自动规则会选的（仅供参考）。当前已指定 ${designated.length} 个。`,
       { parse_mode: 'Markdown' }
     )
   } catch (e) { console.log(`[放号指定] ${name} 池子头消息发送失败:`, e.message) }
@@ -1378,16 +1417,59 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
       })
     } catch (e) { console.log(`[放号指定] ${name} 池子日消息发送失败（${dk}）:`, e.message) }
   }
+  // 已指定但已退出最新池子的条目：指定保留（开抢前复核会剔除并入档），展示时如实标注
+  const poolUcodes = new Set(pool.map(d => d.ucode))
+  const missing = designated.filter(t => !poolUcodes.has(t.ucode))
+  const missingText = missing.length
+    ? `\n⚠️ 其中 ${missing.length} 个已不在最新池子（开抢前复核会剔除）：\n${missing.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${placeShort(t.place)}${t.court || ''}`).join('\n')}`
+    : ''
   try {
     await b.sendMessage(
       chatId,
-      `🎯 已指定 ${designated.length} 个 — 12:00 只抢这些（开抢窗口结束后名单自动归档）`,
+      `🎯 已指定 ${designated.length} 个 — 12:00 只抢这些（开抢窗口结束后名单自动归档）${missingText}`,
       { reply_markup: { inline_keyboard: [[{ text: '🗑️ 清空指定', callback_data: 'rtg_clear' }]] } }
     )
   } catch (e) { console.log(`[放号指定] ${name} 池子汇总消息发送失败:`, e.message) }
 }
 
-// 手动生成候选池（POST /api/release/pool、Telegram /pool 用）：独立扫一遍放号月，
+// 即时查看已存候选池（PR #40，POST /api/release/pool/view、Telegram「🎯 次月抢场」用）：
+// 不触发任何扫描——池子由定时扫描/定向扫描自动刷新，这里只把存池按日推送。
+// 空池按原因如实回一条：官网还没放出下月格子（monthSeen=false）/ 暂无符合条件的场次。
+async function pushStoredReleasePool(name) {
+  const releaseMonth = getReleaseMonthPrefix()
+  const poolRec = releaseTargetStore.getPool(releaseMonth)
+  const slots = poolRec && Array.isArray(poolRec.slots) ? poolRec.slots : []
+  if (slots.length === 0) {
+    const monthSeen = !!(poolRec && poolRec.monthSeen)
+    const b = getBotForPlatform(name)
+    const chatId = getPlatformChatId(name)
+    const text = monthSeen
+      ? `🎯 *放号候选池（${releaseMonth}）*\n━━━━━━━━━━━━━━\n暂无符合条件的场次（周末/祝日或平日 19 点档）。\n扫描还在继续，有符合条件的空位会自动进池，到时点「🎯 次月抢场」即可点选。`
+      : `🎯 *放号候选池（${releaseMonth}）*\n━━━━━━━━━━━━━━\n${releaseMonth} 的格子官网还没放出来，暂时没有候选池。\n放出来后定时扫描会自动生成，到时点「🎯 次月抢场」即可点选。`
+    if (b && chatId) {
+      try { await b.sendMessage(chatId, text, { parse_mode: 'Markdown' }) }
+      catch (e) { console.log(`[放号指定] ${name} 空池说明发送失败:`, e.message) }
+    }
+    return {
+      success: true, empty: true, month: releaseMonth, count: 0,
+      reason: monthSeen ? 'no-candidates' : 'not-released',
+      generatedAt: poolRec ? poolRec.generatedAt : null,
+      weekendAsOf: poolRec?.slices?.weekend?.refreshedAt || null,
+      weekdayAsOf: poolRec?.slices?.weekday?.refreshedAt || null
+    }
+  }
+  const picked = (poolRec.pickedUcodes || []).map(ucode => ({ ucode }))
+  await pushReleasePoolMessages(name, releaseMonth, slots, picked)
+  return {
+    success: true, empty: false, month: releaseMonth, count: slots.length,
+    generatedAt: poolRec.generatedAt,
+    weekendAsOf: poolRec.slices?.weekend?.refreshedAt || null,
+    weekdayAsOf: poolRec.slices?.weekday?.refreshedAt || null
+  }
+}
+
+// 手动生成候选池（POST /api/release/pool，诊断用；PR #40 起 Telegram /pool 改走
+// /api/release/pool/view 即时查看存池，池子由定时扫描自动刷新）：独立扫一遍放号月，
 // 不碰 lastSet/currentSlotMap、不设 releaseScannedDay，与放号日定向扫描互不干扰，
 // 因此放号日前一两天就能先生成池子从容指定。push=false 时只落盘不发消息（接口实测用）。
 async function generateReleasePool(name, { push = true } = {}) {
@@ -1403,7 +1485,7 @@ async function generateReleasePool(name, { push = true } = {}) {
     const slots = await adapter.fetchSlots(platformConfig, { releaseMonth })
     const enriched = enrichSlots(slots, name, platformConfig)
     const filtered = core.filterSlotsByConfig(enriched, platformConfig)
-    const { pool, picked } = buildAndStoreReleasePool(name, filtered, releaseMonth)
+    const { pool, picked } = buildAndStoreReleasePool(name, filtered, releaseMonth, enriched)
     console.log(`[放号指定] ${name} 候选池已生成（${releaseMonth}）：${pool.length} 个候选，自动挑选参考 ${picked.length} 个`)
     if (push) await pushReleasePoolMessages(name, releaseMonth, pool, picked)
     return { success: true, month: releaseMonth, poolCount: pool.length, pickedCount: picked.length }
@@ -1442,7 +1524,7 @@ async function runReleaseTargetScan(name) {
     releaseScannedDay.set(name, jstDateKey(Date.now()))
     // 指定抢单（PR #34）：定向扫描后同步刷新候选池并推送指定入口；
     // 上面的自动挑选结果只作池子里的 ⭐ 参考与预热停靠首目标，不再直接开抢。
-    const { pool } = buildAndStoreReleasePool(name, filtered, releaseMonth)
+    const { pool } = buildAndStoreReleasePool(name, filtered, releaseMonth, enriched)
     await pushReleasePoolMessages(name, releaseMonth, pool, targets)
     console.log(`[放号抢] ${name} 定向扫描锁定 ${targets.length} 个目标（${releaseMonth}，候选池 ${pool.length} 个）`)
     releaseMilestone(name, `定向扫描 成功 锁定${targets.length} ${formatDurationShort(Date.now() - scanStartedAt)}`)
@@ -2214,6 +2296,14 @@ async function scanPlatform(name, options = {}) {
     // 基线推进：全量 = 本轮全部 uid；周末限定 = 平日 uid 保留 + 本轮周末 uid（切片合并）
     const { nextUids, removedUids } = mergeScanBaseline(st.lastSet, filtered, { weekendOnly: weekendScan })
 
+    // 放号候选池随扫描刷新（PR #40）：走到这里 = 本轮扫描成功且通过暴跌防护
+    // （可疑跳过轮在上方已 return、失败轮走 catch，都不会刷新——PR #11 红线）。
+    // 仅对配置了 RELEASE_REMINDER 的平台（江户川）生效；刷新失败只记日志不拖垮扫描。
+    if (normalizeReleaseReminder(getReleaseReminderConfig(name))) {
+      try { refreshReleasePoolFromScan(name, filtered, enriched, weekendScan) }
+      catch (e) { console.log(`[放号指定] ${name} 候选池随扫描刷新失败:`, e.message) }
+    }
+
     // 本平台首次运行：PUSH_ON_INIT 独立处理
     if (st.firstRun) {
       st.firstRun = false
@@ -2598,7 +2688,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ===== 放号指定抢单（PR #34）=====
-    // GET /api/release/targets — 当前放号月的指定名单 + 候选池状态
+    // GET /api/release/targets — 当前放号月的指定名单 + 候选池状态 + 当月存档条数
     if (req.method === 'GET' && pathname === '/api/release/targets') {
       const month = getReleaseMonthPrefix()
       const pool = releaseTargetStore.getPool(month)
@@ -2606,7 +2696,13 @@ const server = http.createServer(async (req, res) => {
         success: true,
         month,
         targets: releaseTargetStore.list(month),
-        pool: pool ? { generatedAt: pool.generatedAt, count: (pool.slots || []).length } : null
+        archivedCount: releaseTargetStore.getArchive(month).length,
+        pool: pool ? {
+          generatedAt: pool.generatedAt,
+          count: (pool.slots || []).length,
+          weekendAsOf: pool.slices?.weekend?.refreshedAt || null,
+          weekdayAsOf: pool.slices?.weekday?.refreshedAt || null
+        } : null
       })
     }
 
@@ -2677,6 +2773,19 @@ const server = http.createServer(async (req, res) => {
         .then(r => { if (!r.success) console.log(`[放号指定] ${name} 手动生成候选池未成功: ${r.message}`) })
         .catch(e => console.log(`[放号指定] ${name} 手动生成候选池失败:`, e.message))
       return json(res, { success: true, message: '候选池生成已触发，完成后推送' })
+    }
+
+    // POST /api/release/pool/view body: { platform? } — 即时查看已存候选池（PR #40）：
+    // 不触发扫描，monitor 直接把存池推送到 Telegram；Telegram「🎯 次月抢场」/ /pool 走这里。
+    if (req.method === 'POST' && pathname === '/api/release/pool/view') {
+      const body = await parseBody(req).catch(() => null)
+      let name = body?.platform || null
+      if (!name) {
+        name = activePlatformNames().find(n => normalizeReleaseReminder(getReleaseReminderConfig(n))) || null
+      }
+      if (!name || !runtime[name]) return json(res, { success: false, message: '没有配置放号提醒的平台' }, 400)
+      const r = await pushStoredReleasePool(name)
+      return json(res, r)
     }
 
     // GET /api/slot/:id（id 为完整 ucode 或 slotToken，按钮只传 token 以规避 callback_data 64 字节限制）
