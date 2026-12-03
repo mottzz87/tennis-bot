@@ -632,6 +632,8 @@ function recordWindowMinutes(d) {
 // 回写结果），流程不断。cancelInFlight 防同一条的确认被重复触发提交。
 const inplaceCancelCards = new Map()
 const cancelInFlight = new Set()
+// 清空指定行内确认（PR #49）：同一条消息的确认清空只许一个在飞，防重复执行。
+const rtgClearInFlight = new Set()
 
 // Tennis Bear 同场校验（PR #39）：该记录的时段与 monitor /api/bear-day
 // 的未来活动块重叠则返回 true；拿不到行程按无重叠处理，不阻断取消。
@@ -676,6 +678,21 @@ function confirmCancelRow(token) {
 // 取消执行中的惰性行（防重复点；点中只回「正在取消中」提示）
 function busyCancelRow(token) {
   return [{ text: '⏳ 取消中…', callback_data: `cancel_busy_${token}` }]
+}
+
+// 清空指定确认行（PR #49）：[✅ 确认清空][↩️ 返回]——rtg_clear 首击只把
+// 按钮行换成这一行（不执行），确认走 rtg_clear_go 唯一执行点，返回走
+// rtg_clear_back 只恢复原行。
+function confirmClearRow() {
+  return [
+    { text: '✅ 确认清空', callback_data: 'rtg_clear_go' },
+    { text: '↩️ 返回', callback_data: 'rtg_clear_back' }
+  ]
+}
+
+// 清空指定原行：池子汇总消息的按钮与清空后收尾重渲染共用同一形态。
+function clearTargetsRow() {
+  return [{ text: '🗑️ 清空指定', callback_data: 'rtg_clear' }]
 }
 
 // 这块键盘是不是预约记录列表：任一行带 cancel_site_ / cancel_na_ 行按钮
@@ -1965,8 +1982,55 @@ function registerHandlers(bot) {
       return
     }
 
-    // --- 放号指定抢单：清空指定（monitor 池子汇总消息上的按钮；全部移入存档） ---
+    // --- 放号指定抢单：清空指定（PR #49 行内确认；monitor 池子汇总消息上的按钮） ---
+    // 首击 rtg_clear 只把按钮行原地换成 [✅ 确认清空][↩️ 返回]，不执行清空；
+    // rtg_clear_go 是唯一执行点（原清空接口 + 全部移入存档，语义不变）；
+    // rtg_clear_back 只恢复该行。三者都必须排在通用 rtg_ 切换分支之前拦截。
     if (data === 'rtg_clear') {
+      const rows = query.message?.reply_markup?.inline_keyboard || []
+      const newRows = replaceKeyboardRow(rows, 'rtg_clear', confirmClearRow())
+      let transformed = false
+      if (newRows && query.message?.message_id) {
+        try {
+          await bot.editMessageReplyMarkup({ inline_keyboard: newRows }, {
+            chat_id: chatId,
+            message_id: query.message.message_id
+          })
+          transformed = true
+        } catch (e) {
+          console.warn('[rtg_clear] 行内确认变身失败:', e.message)
+        }
+      }
+      await bot.answerCallbackQuery(query.id, transformed
+        ? { text: '🗑️ 再点「确认清空」才会清空全部指定' }
+        : { text: '⚠️ 按钮已过期，请重新打开候选池', show_alert: true })
+      return
+    }
+
+    if (data === 'rtg_clear_back') {
+      const rows = query.message?.reply_markup?.inline_keyboard || []
+      const newRows = replaceKeyboardRow(rows, 'rtg_clear_go', clearTargetsRow())
+      if (newRows && query.message?.message_id) {
+        try {
+          await bot.editMessageReplyMarkup({ inline_keyboard: newRows }, {
+            chat_id: chatId,
+            message_id: query.message.message_id
+          })
+        } catch (e) {
+          console.warn('[rtg_clear] 恢复清空按钮失败:', e.message)
+        }
+      }
+      await bot.answerCallbackQuery(query.id, { text: '已返回，未清空' })
+      return
+    }
+
+    if (data === 'rtg_clear_go') {
+      const flightKey = `${chatId}:${query.message?.message_id}`
+      if (rtgClearInFlight.has(flightKey)) {
+        await bot.answerCallbackQuery(query.id, { text: '⏳ 正在清空中，请稍候' })
+        return
+      }
+      rtgClearInFlight.add(flightKey)
       try {
         const res = await monitorApi('POST', '/api/release/targets/clear')
         if (!res.data?.success) {
@@ -1977,14 +2041,16 @@ function registerHandlers(bot) {
           await bot.editMessageText(`🎯 已指定 0 个（已清空 ${res.data.cleared} 个，移入存档）`, {
             chat_id: query.message.chat.id,
             message_id: query.message.message_id,
-            reply_markup: { inline_keyboard: [[{ text: '🗑️ 清空指定', callback_data: 'rtg_clear' }]] }
+            reply_markup: { inline_keyboard: [clearTargetsRow()] }
           })
         } catch (e) {
           console.warn('[rtg_clear] 更新消息失败:', e.message)
         }
-        await bot.answerCallbackQuery(query.id, { text: `🗑️ 已清空指定（${res.data.cleared} 个）` })
+        await bot.answerCallbackQuery(query.id, { text: `🗑️ 已清空指定（${res.data.cleared} 条已存档）` })
       } catch (e) {
         await bot.answerCallbackQuery(query.id, { text: '❌ 操作失败' })
+      } finally {
+        rtgClearInFlight.delete(flightKey)
       }
       return
     }
