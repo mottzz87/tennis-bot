@@ -18,12 +18,15 @@
  *      .<Prop>.<Sub>，值按 FormData 的 String() 语义字符串化），连同
  *      token 一起 POST ReservationCheckList/Next → Result=Ok 时
  *      Information 是确认页相对路径（./X 形式），浏览器整页跳转过去。
- *   3) 确认页（予約取消確認）再提交一次 → 予約取消完了。确认页的提交
- *      形状无法在不真选一条预约走 Next 的前提下实测，本模块按本应用的
- *      通用形态自适应处理：GET 确认页 → harvestFormEntries 收割全部
- *      命名表单字段 + 从内联脚本里找 axios.post 的提交路径（排除
- *      Init/Condition/OpenDialog 等已知非提交端点，优先含 Next 的），
- *      按收割字段原样 POST。解析逻辑由单测锁住（test-cancel）。
+ *   3) 确认页（予約取消確認，/user/ReservationCheckCancelConfirm）再
+ *      提交一次 → 予約取消完了。确认页提交形状已实测确立（2026-12-03
+ *      PR #43 确诊，用户首测失败后扒真页）：页面 DOM 里只有 token 一个
+ *      表单字段，条目数据在内嵌 Vue model（model: JSON.parse("...")
+ *      的 ReservationCheckItems）里；onPostNext 把 token + model 条目
+ *      全字段用与列表页**同一套索引序列化**POST 到
+ *      ReservationCheckCancelConfirm/Next。PR #39 的初版只收割 DOM
+ *      字段 → 只发了 token，服务端收到空条目回 Ok（无可取消），
+ *      回读才暴露未生效——这是首测失败的根因，现已按页面事实重写。
  * 可取消性：DisabledIsDelete === 0 才可取消。实测（2026-12-03 16:25）：
  *   过去的预约与**当天的预约**都是 2（按钮 disabled），明天起为 0 ——
  *   官网在线取消至少在当日已关闭（与「当日不可取消」的常见规则一致）。
@@ -42,7 +45,7 @@
  *   定论失败，message 尽量带站点原文；网络/解析等判 kind:'technical'。
  */
 const { createHttpClient, performLogin } = require('./http-login')
-const { parseResultResponse, resolveSitePath, harvestFormEntries } = require('./api-submit')
+const { parseResultResponse, resolveSitePath } = require('./api-submit')
 const { courtLetterOf } = require('./reservations')
 
 const LIST_PATH = '/user/ReservationCheckList'
@@ -77,17 +80,16 @@ function formDataString(v) {
 }
 
 /**
- * 把一个条目按列表页 onPostNext 的算法序列化成表单字段（有序 pairs）。
- * 页面只把 IsDelete=true 的条目放进 filterLots 并重新从 0 编号；本函数
- * 对应「只选这一条」：index 恒 0，IsDelete 强制 true，其余字段原样。
- * 嵌套对象只展开一层（与页面 JS 一致：Reservation.FeeApplyList 这类
- * 二层数组会被字符串化成 "[object Object],..."，照抄不修正——服务端
- * 模型绑定只取它认识的字段，多余/畸形字段会被忽略，与浏览器行为等价）。
+ * 把一个条目按页面 onPostNext 的算法逐字序列化成表单字段（有序 pairs），
+ * 条目内容原样（不改任何字段）。嵌套对象只展开一层（与页面 JS 一致：
+ * Reservation.FeeApplyList 这类二层数组会被字符串化成
+ * "[object Object],..."，照抄不修正——服务端模型绑定只取它认识的
+ * 字段，多余/畸形字段会被忽略，与浏览器行为等价）。
  */
-function serializeCancelSelection(item, index = 0) {
+function serializeItemPairs(item, index = 0) {
   const pairs = []
-  const selected = { ...item, IsDelete: true }
   const prefix = `ReservationCheckItems[${index}]`
+  const selected = item
   for (const prop of Object.keys(selected)) {
     const v = selected[prop]
     if (Array.isArray(v)) {
@@ -109,6 +111,48 @@ function serializeCancelSelection(item, index = 0) {
     }
   }
   return pairs
+}
+
+/**
+ * 列表页 Next 用：页面只把 IsDelete=true 的条目放进 filterLots 并重新
+ * 从 0 编号；本函数对应「只选这一条」：IsDelete 强制 true，其余原样。
+ */
+function serializeCancelSelection(item, index = 0) {
+  return serializeItemPairs({ ...item, IsDelete: true }, index)
+}
+
+/**
+ * 确认页 Next 用：页面把 model 里的全部条目逐字序列化（确认页 model
+ * 的条目已不带 IsDelete——选定状态由服务端会话承接，页面原样发送，
+ * 本函数同样原样，不补不改）。
+ */
+function serializeConfirmSelection(items) {
+  const pairs = []
+  ;(items || []).forEach((item, i) => pairs.push(...serializeItemPairs(item, i)))
+  return pairs
+}
+
+/**
+ * 从确认页 HTML 提取内嵌 Vue model 的 ReservationCheckItems。
+ * 页面把 model 写成 JSON.parse("<JS 字符串字面量>")（主页实例的
+ * model: 一处；页眉 partial 的 :model='JSON.parse("...")' 是另一份
+ * 不带 ReservationCheckItems 的 model）——逐个候选字面量按
+ * JS 字符串 → JSON 文本 → 对象两段解析，取第一份带
+ * ReservationCheckItems 数组的。取不到返回 null。
+ */
+function extractConfirmModelItems(html) {
+  const text = String(html || '')
+  const re = /JSON\.parse\("((?:\\.|[^"\\])*)"\)/g
+  let m
+  while ((m = re.exec(text)) !== null) {
+    try {
+      const model = JSON.parse(JSON.parse('"' + m[1] + '"'))
+      if (model && Array.isArray(model.ReservationCheckItems)) {
+        return model.ReservationCheckItems
+      }
+    } catch (e) { /* 不是目标 model，继续找下一个 */ }
+  }
+  return null
 }
 
 function pairsToSearchParams(pairs) {
@@ -178,15 +222,14 @@ function siteRefusalMessage(r, fallback) {
 }
 
 /**
- * 确认页解析：收割全部命名表单字段（harvestFormEntries，文档序、同名
- * 保留）+ 从内联脚本找提交端点。端点选取：所有 axios.post("...") 里
- * 排除已知非提交端点（Init/Condition/OpenDialog/InitTerm/Error），
- * 优先含 Next 的，其次第一个候选。找不到端点或一个字段都没收割到
- * → postPath/entries 置空，由调用方判技术失败、不提交。
+ * 确认页解析：提交端点（内联脚本的 axios.post）+ 内嵌 model 条目
+ * （extractConfirmModelItems）。端点选取：排除已知非提交端点
+ * （Init/Condition/OpenDialog/InitTerm/Error），优先含 Next 的，
+ * 其次第一个候选。端点或条目任一缺失 → 由调用方判技术失败、不提交
+ * （PR #43 教训：只发 token 会被服务端当空提交回 Ok，绝不能再发）。
  */
 function parseConfirmPage(html) {
   const text = String(html || '')
-  const entries = harvestFormEntries(text)
   const posts = []
   const re = /axios\.post\(\s*["']([^"']+)["']/g
   let m
@@ -195,7 +238,7 @@ function parseConfirmPage(html) {
   const candidates = posts.filter(p => !banned.test(p))
   const chosen = candidates.find(p => /next/i.test(p)) || candidates[0] || null
   return {
-    entries,
+    items: extractConfirmModelItems(text),
     postPath: chosen ? resolveSitePath(chosen) : null,
     candidates
   }
@@ -285,20 +328,22 @@ async function cancelReservationViaHttp(baseUrl, record, deps = {}) {
       return { success: false, kind: 'technical', message: '取消 Next 未返回确认页地址，未继续提交' }
     }
 
-    // 3. 确认页：收割字段 + 找提交端点 → 提交
+    // 3. 确认页：取本页 token + 内嵌 model 条目 → 按页面算法序列化提交
     const confRes = await client.req(confirmPath)
     const confHtml = await confRes.text()
     const conf = parseConfirmPage(confHtml)
-    if (!conf.postPath || conf.entries.length === 0) {
+    const confToken = extractListToken(confHtml)
+    if (!conf.postPath || !conf.items || conf.items.length === 0 || !confToken) {
       return {
         success: false, kind: 'technical',
-        message: `取消确认页解析失败（端点=${conf.postPath || '无'}，字段=${conf.entries.length}），未提交`
+        message: `取消确认页解析失败（端点=${conf.postPath || '无'}，条目=${conf.items ? conf.items.length : '无'}，token=${confToken ? '有' : '无'}），未提交`
       }
     }
+    const finPairs = [['__RequestVerificationToken', confToken], ...serializeConfirmSelection(conf.items)]
     const finRes = await client.raw(conf.postPath, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: pairsToSearchParams(conf.entries).toString()
+      body: pairsToSearchParams(finPairs).toString()
     })
     const finText = await finRes.text()
     const finVerdict = parseResultResponse(finText)
@@ -337,7 +382,10 @@ module.exports = {
   hhmmNumberToMinutes,
   recordWindowMinutes,
   formDataString,
+  serializeItemPairs,
   serializeCancelSelection,
+  serializeConfirmSelection,
+  extractConfirmModelItems,
   pairsToSearchParams,
   matchCancelItem,
   extractListToken,
