@@ -27,6 +27,18 @@
  *      ReservationCheckCancelConfirm/Next。PR #39 的初版只收割 DOM
  *      字段 → 只发了 token，服务端收到空条目回 Ok（无可取消），
  *      回读才暴露未生效——这是首测失败的根因，现已按页面事实重写。
+ * 列表期间（2026-12-03 晚 PR #45 确诊，用户实测发现假成功后扒真页）：
+ *   Init 的 Condition 必须照页面内嵌 model 原样带全（StartDate=当日
+ *   00:00 +09:00、EndDate=null、IsShowOnly* 两个 false、IsCanceled
+ *   false）。只发两个 IsShowOnly flag 时服务端走**默认期间**（实测
+ *   2026-09-12～2026-12-18 共 50 条封顶），期间外的预约（如 12/21）
+ *   在返回里根本不存在 → 定位落空被误判「官网已无此条」假成功
+ *   （12/21 两条中招，其中 12:00 那条被同步捡回后用户再点、再假
+ *   成功一次）。设施/时间/面字母的匹配口径本身无误：带全 Condition
+ *   后 12/21 スポーツランド条目逐项命中。
+ *   另加保险：严格定位落空时先按「同日 + 同起止分钟 + 未取消」做
+ *   宽松复核，命中疑似条目一律判技术失败、绝不报已取消（见
+ *   findLooseCancelCandidates）。
  * 可取消性：DisabledIsDelete === 0 才可取消。实测（2026-12-03 16:25）：
  *   过去的预约与**当天的预约**都是 2（按钮 disabled），明天起为 0 ——
  *   官网在线取消至少在当日已关闭（与「当日不可取消」的常见规则一致）。
@@ -187,6 +199,50 @@ function matchCancelItem(items, record) {
   return null
 }
 
+/**
+ * Init 的 Condition 字段（有序 pairs），照列表页内嵌 model 的默认值
+ * 原样构造（2026-12-03 PR #45 扒真页确立）：StartDate = 站点当日
+ * （Asia/Tokyo）00:00、EndDate = null（按 FormData String(null) 语义
+ * 发字符串 'null'，与页面一致）、其余三个过滤 flag 全 false。
+ * 缺 StartDate 时服务端走默认期间、期间外预约不可见（见文件头），
+ * 这里一天都不许省。
+ */
+function siteTodayStartJst(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(now)
+  const get = t => parts.find(p => p.type === t)?.value
+  return `${get('year')}-${get('month')}-${get('day')}T00:00:00+09:00`
+}
+
+function buildInitConditionPairs(now = new Date()) {
+  return [
+    ['Condition.StartDate', siteTodayStartJst(now)],
+    ['Condition.EndDate', 'null'],
+    ['Condition.IsShowOnlyPenaltyReservation', 'false'],
+    ['Condition.IsShowOnlyCanceledReservation', 'false'],
+    ['Condition.IsCanceled', 'false']
+  ]
+}
+
+/**
+ * 宽松复核：与记录同日 + 同起止分钟 + 未取消的条目（不看设施/面）。
+ * 严格定位落空但宽松命中 → 官网明明有同日同时段的预约，只是设施/
+ * 面命名口径对不上——这种情况绝不能报「已取消」，由调用方判技术
+ * 失败。已取消条目不算疑似（它对取消而言就是已消失）。
+ */
+function findLooseCancelCandidates(items, record) {
+  if (!Array.isArray(items) || !record) return []
+  const win = recordWindowMinutes(record)
+  if (!win || !record.date) return []
+  return items.filter(it => {
+    const r = it?.Reservation
+    if (!r || r.IsCanceled === true) return false
+    if (String(r.UseDate || '').slice(0, 10) !== record.date) return false
+    return hhmmNumberToMinutes(r.TimeFrom) === win.start && hhmmNumberToMinutes(r.TimeTo) === win.end
+  })
+}
+
 // 列表页 HTML → __RequestVerificationToken（真 input，属性序不定）
 function extractListToken(html) {
   const text = String(html || '')
@@ -256,8 +312,7 @@ async function fetchCancelItems(client) {
   }
   const body = new URLSearchParams()
   body.set('__RequestVerificationToken', token)
-  body.set('Condition.IsShowOnlyPenaltyReservation', 'false')
-  body.set('Condition.IsShowOnlyCanceledReservation', 'false')
+  for (const [k, v] of buildInitConditionPairs()) body.set(k, v)
   const res = await client.raw(INIT_PATH, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -297,6 +352,21 @@ async function cancelReservationViaHttp(baseUrl, record, deps = {}) {
     if (!first.ok) return { success: false, kind: first.kind, message: first.message }
     const match = matchCancelItem(first.items, record)
     if (!match) {
+      // 先宽松复核：同日同时段有未取消条目 = 官网其实有预约，只是
+      // 设施/面口径没对上——判技术失败，绝不报成功（PR #45 红线：
+      // 宁可失败也不能假成功，本地记录由上层保留）。
+      const loose = findLooseCancelCandidates(first.items, record)
+      if (loose.length > 0) {
+        const suspects = loose.map(it => {
+          const r = it.Reservation || {}
+          return `${r.FacilityName || '?'}/${r.ObjectName || '?'}`
+        }).join('、')
+        console.log(`[edogawa] 取消预约：严格定位落空但同日同时段有 ${loose.length} 条疑似条目（${suspects}），取消未执行（${record.place} ${record.date} ${record.time}）`)
+        return {
+          success: false, kind: 'technical',
+          message: `未在官网定位到该预约（同日同时段有 ${loose.length} 条疑似条目：${suspects}），取消未执行`
+        }
+      }
       // 幂等：官网已无此条（用户可能已在官网取消）→ 视为已取消
       console.log(`[edogawa] 取消预约：官网列表已无此预约，视为已取消（${record.place} ${record.date} ${record.time}）`)
       return { success: true, alreadyGone: true, message: '官网预约列表已无此预约（可能已在官网取消）' }
@@ -388,6 +458,9 @@ module.exports = {
   extractConfirmModelItems,
   pairsToSearchParams,
   matchCancelItem,
+  siteTodayStartJst,
+  buildInitConditionPairs,
+  findLooseCancelCandidates,
   extractListToken,
   parseInitItemsResponse,
   siteRefusalMessage,
