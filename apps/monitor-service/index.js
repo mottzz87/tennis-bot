@@ -9,7 +9,7 @@
  *
  * HTTP API:
  *   GET  /api/status
- *   POST /api/run           body: { platforms?: string[] }（省略则全平台扫描）
+ *   POST /api/run           body: { platforms?: string[], statusMessage?: { chatId, messageId } }（省略 platforms 则全平台扫描）
  *   POST /api/pause
  *   POST /api/resume
  *   GET  /api/places
@@ -61,6 +61,7 @@ const {
 } = require('@tennis-bot/utils')
 const { createTransitionTracker, formatDurationShort } = require('@tennis-bot/utils/log-timestamp')
 const { fetchBearDayBlocks } = require('./tennisbear')
+const { createManualRunStatusRegistry } = require('./manual-run-status')
 const { notifyBookingConfigReload } = require('./booking-notify')
 const {
   ReleaseTargetStore, buildCandidatePool, sortDesignatedTargets, resolveDesignatedGrabList,
@@ -2105,59 +2106,111 @@ async function callBookingServiceBatch(slots, platformName) {
 // ========================
 // 手动扫描（Telegram /run、POST /api/run）
 // ========================
+// /run 状态消息收尾（PR #53）：telegram-bot 发的「⏳ 正在抓取最新数据...」
+// 状态消息随 /api/run 带 { chatId, messageId } 过来；本次 run 的平台全部
+// 真正执行完后统一收尾——有结果删状态消息、全无结果原地编辑为暂无可预约、
+// 有失败编辑为失败提示。同组平台共用同一 bot（telegram-bot 按 bot 分组），
+// 故用组内任一平台的 bot 身份编辑/删除即是发消息的同一账号。
+const manualRunStatus = createManualRunStatusRegistry({
+  failsafeMs: 30 * 60 * 1000, // 完成回报万一丢失，30 分钟强制收尾，不留永远转圈的消息
+  finalize: async (group) => {
+    const b = getBotForPlatform(group.botPlatform)
+    if (!b) return
+    if (group.anyResults) {
+      // 结果推送已另发完：删掉状态消息即可，删除失败静默忽略
+      await b.deleteMessage(group.chatId, group.messageId).catch(() => {})
+      return
+    }
+    const text = group.anyError
+      ? `❌ *抓取失败*\n━━━━━━━━━━━━━━\n请稍后再试 /run`
+      : `📭 *暂无可预约*\n━━━━━━━━━━━━━━\n可以稍后再试 /run`
+    try {
+      await b.editMessageText(text, {
+        chat_id: group.chatId,
+        message_id: group.messageId,
+        parse_mode: 'Markdown'
+      })
+    } catch {
+      // 编辑失败才回退到另发一条（旧行为）
+      await b.sendMessage(group.chatId, text, { parse_mode: 'Markdown' }).catch(() => {})
+    }
+  }
+})
+
+
 // 语义：用户主动触发 → 当前配置范围全量扫描并推送（不受 AUTO_BOOK 过滤限制），
 // 不更新全局 diff 状态（lastSet/currentData），避免手动 /run 干扰定时扫描的去重与减少通知。
 //
 // 与定时扫描共用 scanning 守卫：若当前正在扫描/auto-book，不丢弃请求，
 // 而是置 pendingManual，当前任务结束后立即执行一次手动全量扫描。
 async function runManualScan(platformName, options = {}) {
-  const { releaseReminder = false } = options
+  const { releaseReminder = false, statusGroup = null } = options
   const st = runtime[platformName]
   const platformConfig = config.getPlatform(platformName)
   st.scanning = true
+  // 状态消息组收尾回报：results=已推送结果 / empty=无结果 / error=失败
+  // （adapter 缺失等未走完的情况默认 error，见 try 外初始化）
+  let outcome = 'error'
   try {
     const adapter = loadPlatform(platformName)
-    if (!adapter) return
-    const slots = await adapter.fetchSlots(platformConfig)
-    st.rawCells = Array.isArray(adapter.rawCells) ? adapter.rawCells : []
-    console.log(`[手动] ${platformName} 获取 ${slots.length} 个空位`)
+    if (adapter) {
+      const slots = await adapter.fetchSlots(platformConfig)
+      st.rawCells = Array.isArray(adapter.rawCells) ? adapter.rawCells : []
+      console.log(`[手动] ${platformName} 获取 ${slots.length} 个空位`)
 
-    const enriched = enrichSlots(slots, platformName, platformConfig)
-    const filtered = core.filterSlotsByConfig(enriched, platformConfig)
+      const enriched = enrichSlots(slots, platformName, platformConfig)
+      const filtered = core.filterSlotsByConfig(enriched, platformConfig)
 
-    const weekendOnly = releaseReminder || inReleaseWindow(platformName)
-    const title = releaseReminder ? '⏰ 放号 · 周末/祝日空位（到点再点预约）' : undefined
-    const b = getBotForPlatform(platformName)
-    const chatId = getPlatformChatId(platformName)
+      const weekendOnly = releaseReminder || inReleaseWindow(platformName)
+      const title = releaseReminder ? '⏰ 放号 · 周末/祝日空位（到点再点预约）' : undefined
+      const b = getBotForPlatform(platformName)
+      const chatId = getPlatformChatId(platformName)
 
-    if (filtered.length > 0) {
-      await sendTelegram(filtered, Date.now(), title, { weekendOnly })
-    } else if (b && chatId) {
-      await b.sendMessage(
-        chatId,
-        releaseReminder
-          ? `📭 *窗口内暂无周末/祝日空位*\n━━━━━━━━━━━━━━\n继续按间隔自动重扫`
-          : `📭 *暂无可预约*\n━━━━━━━━━━━━━━\n可以稍后再试 /run`,
-        { parse_mode: 'Markdown' }
-      )
+      if (filtered.length > 0) {
+        await sendTelegram(filtered, Date.now(), title, { weekendOnly })
+        outcome = 'results'
+      } else if (statusGroup) {
+        // 带状态消息组：不在这里另发「暂无可预约」，等全组完成时统一收尾
+        outcome = 'empty'
+      } else if (b && chatId) {
+        await b.sendMessage(
+          chatId,
+          releaseReminder
+            ? `📭 *窗口内暂无周末/祝日空位*\n━━━━━━━━━━━━━━\n继续按间隔自动重扫`
+            : `📭 *暂无可预约*\n━━━━━━━━━━━━━━\n可以稍后再试 /run`,
+          { parse_mode: 'Markdown' }
+        )
+        outcome = 'empty'
+      } else {
+        outcome = 'empty'
+      }
     }
   } catch (e) {
     console.log(`[手动] ${platformName} 扫描失败:`, e.message)
+    outcome = 'error'
   } finally {
     st.scanning = false
+    // 先回报本平台完成，再排空队列：排队的手动扫描带的是它自己的组，
+    // 在它真正执行完时另行回报，不会提前收尾本组
+    if (statusGroup) await manualRunStatus.complete(statusGroup, platformName, outcome)
     await drainPendingManual(platformName)
   }
 }
 
 // 手动请求入口：正在扫描/auto-book 则排队，否则立即执行全量扫描
+// 带 statusGroup 时，所有提前返回的路径也要回报完成，否则组永远等不到该平台
 async function requestManualScan(platformName, options = {}) {
+  const { statusGroup = null } = options
+  const skip = async (outcome) => {
+    if (statusGroup) await manualRunStatus.complete(statusGroup, platformName, outcome)
+  }
   const st = runtime[platformName]
-  if (!st) return
+  if (!st) { await skip('error'); return }
   const platformConfig = config.getPlatform(platformName)
-  if (platformConfig.enabled === false) return
+  if (platformConfig.enabled === false) { await skip('empty'); return }
   const adapter = loadPlatform(platformName)
-  if (!adapter) return
-  if (!platformConfig.TARGET_PLACE?.length) return
+  if (!adapter) { await skip('error'); return }
+  if (!platformConfig.TARGET_PLACE?.length) { await skip('empty'); return }
 
   if (st.scanning || st.autoBooking) {
     st.pendingManual = true
@@ -2520,14 +2573,20 @@ const server = http.createServer(async (req, res) => {
       })
     }
 
-    // POST /api/run   body: { platforms?: string[] }（省略则全平台手动扫描）
+    // POST /api/run   body: { platforms?: string[], statusMessage?: { chatId, messageId } }
     // 手动扫描走 requestManualScan：正在扫描/auto-book 时排队，结束后立即执行，不丢弃请求
+    // statusMessage（PR #53）：telegram-bot /run 的状态消息，本次 run 全平台完成时
+    // 由 monitor 收尾（删/改文案）；不带该字段时行为与旧版完全一致（向后兼容）
     if (req.method === 'POST' && pathname === '/api/run') {
       const body = await parseBody(req).catch(() => null)
       const platforms = Array.isArray(body?.platforms) ? body.platforms : null
       const names = platforms && platforms.length > 0 ? platforms : activePlatformNames()
+      const sm = body?.statusMessage
+      const statusGroup = (sm && Number.isFinite(sm.chatId) && Number.isFinite(sm.messageId) && names.length > 0)
+        ? manualRunStatus.create(sm.chatId, sm.messageId, names[0], names)
+        : null
       ;(async () => {
-        for (const p of names) await requestManualScan(p)
+        for (const p of names) await requestManualScan(p, statusGroup ? { statusGroup } : {})
       })().catch(e => console.error('[/api/run] error:', e))
       return json(res, { success: true, message: '扫描已触发' })
     }

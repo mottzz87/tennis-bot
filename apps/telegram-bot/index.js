@@ -991,9 +991,14 @@ function registerHandlers(bot) {
 
   bot.onText(/\/run/, async (msg) => {
     if (!isAdmin(msg)) return
-    await bot.sendMessage(msg.chat.id, `🚀 *手动执行监控*\n━━━━━━━━━━━━━━\n⏳ 正在抓取最新数据...`, { parse_mode: 'Markdown' })
+    const statusMsg = await bot.sendMessage(msg.chat.id, `🚀 *手动执行监控*\n━━━━━━━━━━━━━━\n⏳ 正在抓取最新数据...`, { parse_mode: 'Markdown' })
     const platforms = await getPlatformsForBot(bot)
-    await monitorApi('POST', '/api/run', { platforms })
+    // 状态消息随 run 一起交给 monitor 收尾（PR #53）：有结果删掉、全无结果
+    // 原地改成「暂无可预约」，不再留一条永远"正在抓取"的消息
+    const statusMessage = statusMsg?.message_id
+      ? { chatId: msg.chat.id, messageId: statusMsg.message_id }
+      : undefined
+    await monitorApi('POST', '/api/run', { platforms, statusMessage })
   })
 
   // 放号指定抢单（PR #34）：/pool 即时查看已存候选池（带 🎯 指定按钮，PR #40）；/targets 查看当前指定名单
