@@ -14,12 +14,18 @@
  * - release-targets-archive.json：{ [month]: [archivedEntry] }
  *   archivedEntry = slot 身份字段 + removedAt + reason（+ result，开抢出名单/窗口结束归档时带）。
  *   移除一律入档不丢弃：单条移除=手动移除、手动清空=手动清空、窗口结束=窗口结束自动归档、
- *   开抢终局（订成/被抢走/复核剔除）=开抢结果出名单。
+ *   开抢终局（订成/被抢走/复核剔除）=开抢结果出名单、窗口前被订走=同步清理出名单。
  *
  * 名单语义（PR #50）：名单 = 「还没到手的待抢清单」。开抢出现终局即立刻出名单：
  * 抢成→已订成、被别人抢走（业务终态）→已被抢走、开抢前复核剔除→被 11:00 复核剔除；
  * 技术失败保留在名单，窗口结束归档时标 失败、从未轮到的标 未执行。
  * 窗口结束归档只处理名单里剩下的条目，不会重复归档已出名单的条目。
+ *
+ * 窗口前同步清理（PR #52）：窗口前（含放号日上午）指定条目被别人先订走时，
+ * 随每轮成功扫描同步出名单——连续两轮「覆盖且缺席」才移除（judgeDesignatedSync
+ * + DesignatedAbsenceTracker），存档原因=同步清理出名单、结果=已被预订（窗口前），
+ * 不发 Telegram 通知（用户只看名单/池子最终状态）；移除后不自动恢复指定。
+ * 开抢复核剔除仍是最后兜底。
  *
  * 开抢结果标签：已订成 / 已被抢走 / 失败 / 被 11:00 复核剔除 / 未执行。
  */
@@ -32,12 +38,16 @@ const REASON_MANUAL_REMOVE = '手动移除'
 const REASON_MANUAL_CLEAR = '手动清空'
 const REASON_WINDOW_END = '窗口结束自动归档'
 const REASON_GRAB_OUTCOME = '开抢结果出名单'
+const REASON_SYNC_REMOVE = '同步清理出名单'
 
 const RESULT_BOOKED = '已订成'
 const RESULT_TAKEN = '已被抢走'
 const RESULT_FAILED = '失败'
 const RESULT_REVIEW_DROPPED = '被 11:00 复核剔除'
 const RESULT_NOT_EXECUTED = '未执行'
+// 窗口前同步清理专用标签（PR #52）：与开抢的「已被抢走」区分，且不计入
+// grabProgress（grabProgress 只数开抢终局三标签，本标签天然不在其口径内）
+const RESULT_TAKEN_PRE_WINDOW = '已被预订（窗口前）'
 
 // slot 身份字段白名单（存盘只留这些，保证同一 slot 在各路径下标识一致）
 const SLOT_FIELDS = ['platform', 'place', 'court', 'courts', 'date', 'time', 'start', 'end', 'dateDisplay', 'uid', 'ucode']
@@ -90,6 +100,78 @@ function resolveDesignatedGrabList(designated, poolSlots) {
     else dropped.push(t)
   }
   return { kept, dropped }
+}
+
+// ========================
+// 窗口前同步清理判定（PR #52，用户 2026-12-04 拍板）
+// ========================
+// 判定口径（一轮成功扫描、本轮完整可订集合 availableUcodes）：
+// - covered（本轮覆盖了该条目的日期+场馆）：全量轮 = 扫描成功即全域覆盖
+//   （与池子刷新同一信任门槛：扫描成功且过暴跌防护才走到判定）；周末限定轮
+//   （放号日 11:30–12:30）只覆盖周末/祝日日，工作日条目一律 uncovered。
+// - present：covered 且条目 ucode 仍在本轮可订集合内。
+// - absent：covered 且已不在可订集合（被别人订走/该时段消失）。
+//   注意：以「完整可订集合」为准，绝不用候选池成员资格判定——池子有
+//   goodDays 过滤与分片冻结，仍可订的条目也可能不在池子里，会误伤。
+// - uncovered：本轮没覆盖该条目 → 不判定（计数不变）。
+// 返回 Map<ucode, 'present' | 'absent' | 'uncovered'>
+function judgeDesignatedSync(targets, availableUcodes, { weekendOnly = false } = {}) {
+  const avail = availableUcodes instanceof Set ? availableUcodes : new Set(availableUcodes || [])
+  const verdicts = new Map()
+  for (const t of targets || []) {
+    if (!t || !t.ucode) continue
+    if (weekendOnly && !isWeekendOrHoliday(t)) {
+      verdicts.set(t.ucode, 'uncovered')
+    } else if (avail.has(t.ucode)) {
+      verdicts.set(t.ucode, 'present')
+    } else {
+      verdicts.set(t.ucode, 'absent')
+    }
+  }
+  return verdicts
+}
+
+// 缺席两轮确认（PR #52）：同一条目连续 confirmRounds 轮 absent 才判移除；
+// 中间任一轮 present → 计数清零；uncovered 轮 → 计数不变（不推进也不清零）。
+// 状态只存内存：monitor 重启清零 = 重新累计，方向安全（宁可晚移不可误移）。
+// observe 时顺带修剪已不在名单中的条目计数，防止状态残留串扰。
+class DesignatedAbsenceTracker {
+  constructor({ confirmRounds = 2 } = {}) {
+    this.confirmRounds = confirmRounds
+    this.counts = new Map() // ucode -> 连续缺席轮数
+  }
+
+  // targets：当前名单条目；verdicts：judgeDesignatedSync 的返回。
+  // 返回本轮达到确认门槛、应移除的 ucode 数组（达到后计数随之清除）。
+  observe(targets, verdicts) {
+    const alive = new Set()
+    const due = []
+    for (const t of targets || []) {
+      if (!t || !t.ucode) continue
+      alive.add(t.ucode)
+      const v = verdicts && typeof verdicts.get === 'function' ? verdicts.get(t.ucode) : undefined
+      if (v === 'present') {
+        this.counts.delete(t.ucode)
+      } else if (v === 'absent') {
+        const n = (this.counts.get(t.ucode) || 0) + 1
+        if (n >= this.confirmRounds) {
+          this.counts.delete(t.ucode)
+          due.push(t.ucode)
+        } else {
+          this.counts.set(t.ucode, n)
+        }
+      }
+      // 'uncovered' / 无判定 → 计数原样保留
+    }
+    for (const k of [...this.counts.keys()]) {
+      if (!alive.has(k)) this.counts.delete(k)
+    }
+    return due
+  }
+
+  countOf(ucode) {
+    return this.counts.get(ucode) || 0
+  }
 }
 
 class ReleaseTargetStore {
@@ -398,13 +480,17 @@ module.exports = {
   sortDesignatedTargets,
   resolveDesignatedGrabList,
   pickSlotFields,
+  judgeDesignatedSync,
+  DesignatedAbsenceTracker,
   REASON_MANUAL_REMOVE,
   REASON_MANUAL_CLEAR,
   REASON_WINDOW_END,
   REASON_GRAB_OUTCOME,
+  REASON_SYNC_REMOVE,
   RESULT_BOOKED,
   RESULT_TAKEN,
   RESULT_FAILED,
   RESULT_REVIEW_DROPPED,
-  RESULT_NOT_EXECUTED
+  RESULT_NOT_EXECUTED,
+  RESULT_TAKEN_PRE_WINDOW
 }
