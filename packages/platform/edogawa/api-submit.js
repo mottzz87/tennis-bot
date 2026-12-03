@@ -689,6 +689,8 @@ function buildTimeNextPayload(harvest, slotData) {
  * @param {string} [html] - 详情页 HTML（与 page 二选一，优先）
  * @param {Object} platformConfig - BOOK_PEOPLE / BOOK_EVENT_NAME / BOOK_PURPOSE
  * @returns {Promise<{ok:true, completeUrl:string} | {ok:false, stage:string, kind:string, message:string}>}
+ *   返回值另带附加字段 timings { validateMs, nextMs }（毫秒，未达阶段为
+ *   null），供日常路径计时汇总用；既有调用方忽略即可。
  *   stage: harvest | validate | next | exception。
  *   kind: business | technical —— 供 bookOneBatch 决定是否回退 UI：
  *   只有 next 阶段收到官网可解析的 Result 非 Ok（明确业务拒绝）才是
@@ -700,6 +702,12 @@ function buildTimeNextPayload(harvest, slotData) {
  *   后续由官网预约同步对账兜底）。
  */
 async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
+  // 分段计时（毫秒）：随返回值带出 timings { validateMs, nextMs }（未达
+  // 阶段为 null），仅供日常路径打一行计时汇总用；放号链忽略此附加字段，
+  // 本函数的判定/请求行为不因此改变。
+  const timings = { validateMs: null, nextMs: null }
+  let validateStartedAt = 0
+  let nextStartedAt = 0
   try {
     const html = htmlArg != null ? String(htmlArg) : await page.content()
     const harvest = parseDetailForm(html)
@@ -708,9 +716,10 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
       eventName: platformConfig.BOOK_EVENT_NAME || undefined,
       purposeLabel: platformConfig.BOOK_PURPOSE || undefined
     })
-    if (!built.ok) return { ok: false, stage: 'harvest', kind: 'technical', message: built.reason }
+    if (!built.ok) return { ok: false, stage: 'harvest', kind: 'technical', message: built.reason, timings }
     console.log(`[edogawa] API 直提：收割字段 ${built.meta.fieldCount} 个（利用枠 ${built.meta.itemCount}，用途${built.meta.purposeMatched ? `命中 ${built.meta.purposeGroups} 组` : '未命中，保持页面原值'}），发 Validate`)
 
+    validateStartedAt = Date.now()
     const vRes = await req(`${DETAIL_PATH}/Validate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -718,17 +727,19 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
     })
     const vStatus = typeof vRes.status === 'function' ? vRes.status() : 0
     const vText = await vRes.text()
+    timings.validateMs = Date.now() - validateStartedAt
     if (vStatus >= 400) {
-      return { ok: false, stage: 'validate', kind: 'technical', message: `Validate HTTP ${vStatus}: ${vText.slice(0, 120)}` }
+      return { ok: false, stage: 'validate', kind: 'technical', message: `Validate HTTP ${vStatus}: ${vText.slice(0, 120)}`, timings }
     }
     const v = parseValidateResponse(vText)
     if (!v.ok) {
       // validate 阶段被拒可能是我方载荷问题（字段顺序/取值），UI 用真实
       // 表单交互有机会成功 → 一律 technical、回退 UI（2026-12-02 同意
       // 条款顺序 bug 的 E-203-000044 就是这一类）。
-      return { ok: false, stage: 'validate', kind: 'technical', message: `Validate 未通过（Result=${v.result || '?'}）${v.message ? ': ' + v.message : ''}` }
+      return { ok: false, stage: 'validate', kind: 'technical', message: `Validate 未通过（Result=${v.result || '?'}）${v.message ? ': ' + v.message : ''}`, timings }
     }
 
+    nextStartedAt = Date.now()
     const nRes = await req(`${DETAIL_PATH}/Next`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -737,6 +748,7 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
     const finalUrl = typeof nRes.url === 'function' ? nRes.url() : ''
     const nStatus = typeof nRes.status === 'function' ? nRes.status() : 0
     const nText = await nRes.text().catch(() => '')
+    timings.nextMs = Date.now() - nextStartedAt
     // 成功判定（2026-12-02 第二次实测修正）：经 context.request 发出的
     // Next 返回 JSON {"Result":"Ok","Information":"./AvailabilityCheck-
     // ApplyComplete"}，响应 URL 停在 /Next 不跳转——先按 JSON 判；
@@ -751,10 +763,10 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
       try {
         if (finalUrl) completeUrl = new URL(completeUrl, finalUrl).href
       } catch { /* 保持站点路径 */ }
-      return { ok: true, completeUrl }
+      return { ok: true, completeUrl, timings }
     }
     if (isCompleteUrl(finalUrl)) {
-      return { ok: true, completeUrl: finalUrl }
+      return { ok: true, completeUrl: finalUrl, timings }
     }
     const snippet = stripTags(nText).replace(/\s+/g, ' ').trim().slice(0, 150)
     // 失败分类（bookOneBatch 据此决定是否回退 UI）：响应里有可解析的
@@ -771,17 +783,22 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
         ok: false,
         stage: 'next',
         kind: 'business',
-        message: `Next 被官网业务拒绝（Result=${parsed.result}）${detail ? ': ' + detail : ''}`
+        message: `Next 被官网业务拒绝（Result=${parsed.result}）${detail ? ': ' + detail : ''}`,
+        timings
       }
     }
     return {
       ok: false,
       stage: 'next',
       kind: 'technical',
-      message: `Next 后未到达完成页（HTTP ${nStatus || '?'}，url=${finalUrl || '未知'}）${snippet ? ': ' + snippet : ''}`
+      message: `Next 后未到达完成页（HTTP ${nStatus || '?'}，url=${finalUrl || '未知'}）${snippet ? ': ' + snippet : ''}`,
+      timings
     }
   } catch (e) {
-    return { ok: false, stage: 'exception', kind: 'technical', message: e.message }
+    // 异常中断时把已开始未落数的段补上（耗时真实发生过，计时行要看得见）
+    if (validateStartedAt && timings.validateMs == null) timings.validateMs = Date.now() - validateStartedAt
+    if (nextStartedAt && timings.nextMs == null) timings.nextMs = Date.now() - nextStartedAt
+    return { ok: false, stage: 'exception', kind: 'technical', message: e.message, timings }
   }
 }
 

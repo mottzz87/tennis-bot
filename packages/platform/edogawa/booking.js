@@ -782,6 +782,31 @@ function buildRemainderSlots(slotData, selectedCells, platformConfig) {
 }
 
 /**
+ * 日常预订分段计时汇总行（纯函数，可单测）：seg 各段为毫秒（null/非数
+ * = 未达，显示 -），totalMs 为全链总耗时，failLabel 为失败段名（成功
+ * 传 null）。一行短日志，用户口径「尽可能短和易读」：
+ *   [edogawa] [日常] 计时 导航8.2 登录1.3 选时2.1 校验0.0 验证1.0 提交0.9 总13.5
+ * 失败时尾部带「失败@段名」。
+ */
+function formatDailyTimingLine(seg, totalMs, failLabel) {
+  const f = v => (v == null || !Number.isFinite(v) ? '-' : (v / 1000).toFixed(1))
+  const s = seg || {}
+  let line = `[edogawa] [日常] 计时 导航${f(s.nav)} 登录${f(s.login)} 选时${f(s.hop)} 校验${f(s.coverage)} 验证${f(s.validate)} 提交${f(s.next)} 总${f(totalMs)}`
+  if (failLabel) line += ` 失败@${failLabel}`
+  return line
+}
+
+/**
+ * 日常预订浏览器回退计时行（纯函数，可单测）：API 路径技术失败回退
+ * 浏览器流程后打一行——浏览器段耗时 + 本单总耗时（API 段的分段数据
+ * 在其自身的计时行里）。
+ */
+function formatDailyFallbackLine(browserMs, totalMs) {
+  const f = v => (v == null || !Number.isFinite(v) ? '-' : (v / 1000).toFixed(1))
+  return `[edogawa] [日常] 计时 回退浏览器${f(browserMs)} 总${f(totalMs)}`
+}
+
+/**
  * 日常预订 API 路径（2026-12-02，用户拍板日常预订也切 API）：游客导航 →
  * 同一 cookie jar 上 HTTP 登录 → postTimeNext → 选格覆盖校验 →
  * submitViaApi。成功不抓完成页费用（fee=null，用户口径：为一个金额多发
@@ -811,25 +836,44 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   const client = createClient(baseUrl)
   const req = client.req
 
+  // 分段计时（毫秒）：每单结束打一行 [日常] 计时 汇总（成功/失败都打，
+  // 失败带失败段名）——纯打点，不改变任何判定与请求行为。
+  const timingStartedAt = Date.now()
+  const seg = { nav: null, login: null, hop: null, coverage: null, validate: null, next: null }
+  const logTiming = failLabel => console.log(formatDailyTimingLine(seg, Date.now() - timingStartedAt, failLabel))
+
   // 1. 游客态导航拿时间页地址（确定性失败直接成定论，与原流程一致）
   let nav
+  const navStartedAt = Date.now()
   try {
     nav = await doResolve(req, slotData, scanDays, startOffset)
   } catch (e) {
+    seg.nav = Date.now() - navStartedAt
+    logTiming('导航')
     return { outcome: 'technical', reason: `导航异常: ${e.message}` }
   }
-  if (!nav.ok) return { outcome: 'final', result: { success: false, message: nav.message } }
+  seg.nav = Date.now() - navStartedAt
+  if (!nav.ok) {
+    logTiming('导航')
+    return { outcome: 'final', result: { success: false, message: nav.message } }
+  }
 
   // 2. 同一 jar 上 HTTP 登录（失败一律技术失败 → 回退浏览器，浏览器流程
   //    自带 Next 后登录，能绕开 HTTP 登录自身的偶发问题）
+  const loginStartedAt = Date.now()
   const login = await doLogin(client, process.env.EDOGAWA_USER_ID, process.env.EDOGAWA_PASSWORD)
+  seg.login = Date.now() - loginStartedAt
   if (!login.ok) {
+    logTiming('登录')
     return { outcome: 'technical', reason: `HTTP 登录未成功（${login.stage}/${login.kind}: ${login.message}）` }
   }
 
   // 3. 时间页跳（任一 stage 失败都是技术失败 → 回退浏览器重走全流程）
+  const hopStartedAt = Date.now()
   const hop = await doPostTimeNext({ req, timeUrl: nav.timeUrl, slot: slotData })
+  seg.hop = Date.now() - hopStartedAt
   if (!hop.ok) {
+    logTiming('选时')
     return { outcome: 'technical', reason: `API 时间页跳未成功（${hop.stage}: ${hop.message}）` }
   }
 
@@ -839,12 +883,15 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   //     （浏览器 selectTimeCells 是同一套选格逻辑，回退只会照样少订；
   //     语义同放号路径 kind:'select' 的「选不全不硬订」）。校验零额外
   //     请求：只比对 hop.meta.selectedCells 与请求窗口两个现成数据。
+  const coverageStartedAt = Date.now()
   const coverage = selectionCoverage(slotData, hop.meta && hop.meta.selectedCells)
+  seg.coverage = Date.now() - coverageStartedAt
   if (coverage && !coverage.complete) {
     // 余段（用户 2026-12-02 要求）：还能订的连续段随失败结果带回，调用方
     // 登记后带预约按钮推给用户点选（只推不自动订）；0 格/跨面时为空，不挂。
     const remainders = buildRemainderSlots(slotData, hop.meta && hop.meta.selectedCells, platformConfig)
     console.log(`[edogawa] 日常预订选格覆盖不完整，不提交（${slotData.place} ${slotData.date} ${slotData.time}，可订 ${coverage.covered}/${coverage.total} 格，余段 ${remainders.length} 段）`)
+    logTiming('校验')
     return {
       outcome: 'final',
       result: {
@@ -862,8 +909,14 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   //    在选格阶段以「已被预约」收场，不会双订；与 bookOneBatch 的既有
   //    口径一致，最终由官网预约同步对账）。
   const api = await doSubmit({ req, html: hop.html, platformConfig })
+  // Validate/Next 两段由 submitViaApi 内部计时随返回值带出（timings）
+  if (api.timings) {
+    seg.validate = api.timings.validateMs
+    seg.next = api.timings.nextMs
+  }
   if (api.ok) {
     console.log(`[edogawa] 日常预订 API 全链成功: ${slotData.place} ${slotData.date} ${slotData.time}`)
+    logTiming(null)
     return {
       outcome: 'final',
       result: { success: true, message: `已提交预约: ${slotData.place} ${slotData.date} ${slotData.time}`, fee: null }
@@ -871,8 +924,10 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   }
   if (api.kind === 'business') {
     console.log(`[edogawa] 日常预订 API 直提被官网业务拒绝，不回退浏览器（${slotData.place} ${slotData.date} ${slotData.time}）: ${api.message}`)
+    logTiming('提交')
     return { outcome: 'final', result: { success: false, message: `官网业务拒绝: ${api.message}` } }
   }
+  logTiming(api.stage === 'validate' ? '验证' : '提交')
   return { outcome: 'technical', reason: `API 直提未成功（${api.stage}: ${api.message}）` }
 }
 
@@ -900,6 +955,7 @@ async function bookSlot(adapter, slotData, platformConfig, deps = {}) {
 
   const viaApi = deps.bookSlotViaApi || bookSlotViaApi
   const viaBrowser = deps.bookSlotViaBrowser || bookSlotViaBrowser
+  const bookStartedAt = Date.now()
   let apiOutcome = null
   try {
     apiOutcome = await viaApi(adapter, slotData, platformConfig, scanDays, startOffset)
@@ -908,7 +964,10 @@ async function bookSlot(adapter, slotData, platformConfig, deps = {}) {
   }
   if (apiOutcome && apiOutcome.outcome === 'final') return apiOutcome.result
   console.log(`[edogawa] 日常预订 API 路径未成功（${apiOutcome ? apiOutcome.reason : '未知原因'}），回退浏览器流程`)
-  return viaBrowser(adapter, slotData, platformConfig, scanDays, startOffset)
+  const browserStartedAt = Date.now()
+  const browserResult = await viaBrowser(adapter, slotData, platformConfig, scanDays, startOffset)
+  console.log(formatDailyFallbackLine(Date.now() - browserStartedAt, Date.now() - bookStartedAt))
+  return browserResult
 }
 
 /**
@@ -1680,6 +1739,8 @@ module.exports = {
   resolveDailyTimeUrl,
   selectionCoverage,
   buildRemainderSlots,
+  formatDailyTimingLine,
+  formatDailyFallbackLine,
   prepareSession,
   prepareHttpSession,
   bookBatchesWithPreparedSession,
