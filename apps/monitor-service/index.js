@@ -64,8 +64,9 @@ const { fetchBearDayBlocks } = require('./tennisbear')
 const { notifyBookingConfigReload } = require('./booking-notify')
 const {
   ReleaseTargetStore, buildCandidatePool, sortDesignatedTargets, resolveDesignatedGrabList,
-  REASON_GRAB_OUTCOME,
-  RESULT_BOOKED, RESULT_TAKEN, RESULT_FAILED, RESULT_REVIEW_DROPPED
+  judgeDesignatedSync, DesignatedAbsenceTracker,
+  REASON_GRAB_OUTCOME, REASON_SYNC_REMOVE,
+  RESULT_BOOKED, RESULT_TAKEN, RESULT_FAILED, RESULT_REVIEW_DROPPED, RESULT_TAKEN_PRE_WINDOW
 } = require('./release-targets')
 
 const DATA_DIR = process.env.MONITOR_DATA_DIR || path.resolve(__dirname, '../../data')
@@ -79,6 +80,9 @@ config.load()
 // 放号指定抢单（PR #34）：指定名单 + 候选池 + 移出存档，存 DATA_DIR 下的
 // release-targets.json / release-targets-archive.json，重启不丢
 const releaseTargetStore = new ReleaseTargetStore({ dir: DATA_DIR })
+
+// 窗口前同步清理的缺席计数（PR #52）：内存态，重启清零（安全方向）
+const designatedAbsenceTracker = new DesignatedAbsenceTracker()
 
 // ========================
 // Telegram Bot（仅发送，不 polling）
@@ -1361,6 +1365,36 @@ function refreshReleasePoolFromScan(name, filtered, enriched, weekendScan) {
   return rec
 }
 
+// 指定名单窗口前同步清理（PR #52，用户 2026-12-04 拍板）：指定条目被别人先
+// 订走时，随每轮成功扫描同步出名单，让名单全程真实、用户能及时补指定。
+// 与池子刷新挂同一切点、同一信任门槛（扫描成功且过暴跌防护才走到这里）。
+// 判定以本轮完整可订集合（filtered）为准，绝不用池子成员资格（池子有
+// goodDays 过滤与分片冻结，会误伤仍可订的条目）；同一条目连续两轮「覆盖且
+// 缺席」才移除（judgeDesignatedSync + designatedAbsenceTracker），周末限定轮
+// 不判定工作日条目。移除入档：原因=同步清理出名单、结果=已被预订（窗口前）
+// （不计入 grabProgress 的 taken）。按用户定版不发任何 Telegram 通知，
+// 只记日志；移除后即使时段再空出来也只回池子、不自动恢复指定。
+// 开抢前复核剔除（PR #50）仍是最后兜底，本函数不替代它。
+function syncRemoveTakenDesignated(name, filtered, weekendScan) {
+  const releaseMonth = getReleaseMonthPrefix()
+  const designated = releaseTargetStore.list(releaseMonth)
+    .filter(t => (t.platform || name) === name)
+  const availableUcodes = new Set((filtered || []).map(d => d.ucode))
+  const verdicts = judgeDesignatedSync(designated, availableUcodes, { weekendOnly: !!weekendScan })
+  const due = designatedAbsenceTracker.observe(designated, verdicts)
+  const removed = []
+  for (const ucode of due) {
+    const archived = releaseTargetStore.remove(
+      releaseMonth, ucode, REASON_SYNC_REMOVE, RESULT_TAKEN_PRE_WINDOW
+    )
+    if (archived) removed.push(archived)
+  }
+  if (removed.length) {
+    console.log(`[放号指定] ${name} 同步移除已被预订的指定 ${removed.length} 条（连续两轮确认）：${removed.map(t => `${t.dateDisplay || t.date} ${t.time || ''} ${placeShort(t.place)}${t.court || ''}`).join('、')}`)
+  }
+  return removed
+}
+
 // 池子截至时间文案（PR #40 分片版）：两片刷新时间一致 → 单个「截至 HH:MM」；
 // 不一致（如放号日周末片已刷到 12:05、工作日晚场片冻结在 11:00）→ 如实分开标注，
 // 不用一个总时间糊过去。返回括号内文案（不含括号本身），无时间 → ''。
@@ -2355,6 +2389,9 @@ async function scanPlatform(name, options = {}) {
     if (normalizeReleaseReminder(getReleaseReminderConfig(name))) {
       try { refreshReleasePoolFromScan(name, filtered, enriched, weekendScan) }
       catch (e) { console.log(`[放号指定] ${name} 候选池随扫描刷新失败:`, e.message) }
+      // 指定名单同步清理（PR #52）：与池子刷新同一信任门槛；失败只记日志
+      try { syncRemoveTakenDesignated(name, filtered, weekendScan) }
+      catch (e) { console.log(`[放号指定] ${name} 指定名单同步清理失败:`, e.message) }
     }
 
     // 本平台首次运行：PUSH_ON_INIT 独立处理
