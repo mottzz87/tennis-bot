@@ -8,7 +8,7 @@
  * - 提供预约数据查询 API
  *
  * API:
- *   POST /api/book            { platform, slot }       单时段（常规路径）
+ *   POST /api/book            { platform, slot }       单时段（常规路径；开抢批量进行中时同平台单条入队，批次间隙用常驻会话插入订，见 PR #51）
  *   POST /api/book            { platform, slots }      批量（放号窗口：单会话顺序抢）
  *   POST /api/book/prepare    { platform, slot? }      放号窗口预热：先登录+常驻首个目标的时间选择页（单会话；无目标时常驻 Home）
  *   GET  /api/booked           -> 全部预约记录
@@ -32,6 +32,7 @@ const ConfigManager = require('@tennis-bot/config')
 const { reconcileBookedSlots } = require('./sync')
 const { createConfigReloader } = require('./config-reload')
 const { createParkedSessionManager } = require('./parked-session')
+const { createBookInsertQueue } = require('./book-insert-queue')
 const fs = require('fs')
 const path = require('path')
 
@@ -111,7 +112,15 @@ const RETRYABLE_BOOKING_MESSAGE = /timeout|timed out|ECONNRESET|ECONNREFUSED|EAI
 // 见 ./park-policy（preparedExpireAt：截止 + 5 分钟与 30 分钟兜底取较晚者）
 let preparing = false // 正在 prepare（防重复并发）
 let batchRunning = false // 批量顺序抢进行中（防重复调用）
+let batchPlatform = null // 批量进行中的平台（PR #51：插入排队只对同平台单条生效）
 const parkStore = createParkedSessionManager({ isBatchRunning: () => batchRunning })
+
+// 开抢进行中单条预约的插入队列（PR #51）：批量进行中同平台单条不另起
+// 登录（官网单点登录会踢掉常驻会话），先进队挂起；批量链每批之间经
+// serveInsert 钩子取走队头一笔、用同一常驻会话订掉；批次结束没轮到的
+// 在收尾时走日常路径。队列本体见 ./book-insert-queue。
+const insertQueue = createBookInsertQueue()
+const INSERT_QUEUE_TIMEOUT_MS = 40 * 60 * 1000 // 与 server.requestTimeout 对齐的兜底，防无限挂起
 
 // ===== 官网预约同步（江户川，只读）=====
 // 用户直接在官网订的场次不经过 bot，服务器没有记录（守卫看不到、提醒不发）。
@@ -262,6 +271,95 @@ async function handlePrepare(body) {
   }
 }
 
+// [放号] 里程碑短标签（与 edogawa booking.js 的 msLabel 同口径：短场馆名+面 月-日 时段）
+function insertLabel(slot, platformConfig) {
+  const short = platformConfig?.PLACE_MAP?.[slot?.place]?.short
+  return `${short || slot?.place || ''}${slot?.court || ''} ${String(slot?.date || '').slice(5)} ${slot?.time || ''}`
+}
+
+// 预约成功落一条本地记录（与 handleBook/handleBookBatch 的记录形状一致；
+// 按 uid/ucode 去重，已有则跳过）。插入单条订成时用：批量结果回传后
+// handleBookBatch 的批量落记录也会处理同 uid，靠这里的去重防双写。
+async function appendBookedRecord(platformName, slot, fee) {
+  const bookedSlots = await storage.getBookedSlots()
+  const ucode = slot.ucode || `${slot.place}_${slot.court}_${slot.date}_${slot.time}`
+  if (bookedSlots.some(s => s.uid === slot.uid || s.ucode === ucode)) return false
+  bookedSlots.push({
+    uid: slot.uid || ucode,
+    ucode,
+    platform: platformName,
+    place: slot.place,
+    court: slot.court,
+    courts: slot.courts || null,
+    date: slot.date,
+    time: slot.time,
+    dateDisplay: slot.dateDisplay || '',
+    reminderEnabled: true,
+    facilityFee: fee?.facility ?? null,
+    lightingFee: fee?.lighting ?? null,
+    totalFee: fee?.total ?? null,
+    bookedAt: Date.now(),
+    create: new Date().toLocaleString()
+  })
+  await storage.saveBookedSlots(bookedSlots)
+  return true
+}
+
+// PR #51：开抢进行中同平台单条入队挂起。返回的 Promise 在该笔被间隙
+// 服务（批次内同会话订）或批次收尾走日常路径时 settle；40 分钟兜底
+// 超时先摘队再回失败——避免无限挂起，也避免回了失败之后又被订成。
+function enqueueBookInsert(platformName, slot, taskKey) {
+  if (insertQueue.has(taskKey)) {
+    return { success: false, message: 'Duplicate' }
+  }
+  return new Promise(resolve => {
+    const entry = {
+      key: taskKey, platform: platformName, slot, enqueuedAt: Date.now(),
+      settled: false, timer: null,
+      settle(result) {
+        if (entry.settled) return
+        entry.settled = true
+        if (entry.timer) clearTimeout(entry.timer)
+        resolve(result)
+      }
+    }
+    entry.timer = setTimeout(() => {
+      if (insertQueue.remove(taskKey)) {
+        console.log(`[放号] 插入单条 超时摘队 ${insertLabel(slot)}`)
+        entry.settle({ success: false, message: '开抢排队超时，请稍后再试' })
+      }
+    }, INSERT_QUEUE_TIMEOUT_MS)
+    if (entry.timer.unref) entry.timer.unref()
+    insertQueue.enqueue(entry)
+    console.log(`[放号] 插入单条 排队 ${insertLabel(slot)}（队列 ${insertQueue.size()}）`)
+  })
+}
+
+// PR #51：批次结束收尾——队列里没轮到的单条走常规日常路径逐笔订掉
+// （FIFO 串行：日常路径每笔各自登录，并行会互踢）。日常登录会顶掉官
+// 网会话：若常驻会话被 settle 保留，先销毁它再走日常——否则它的保活
+// 重登可能反踢正在订的日常单，下一波开抢也会借到被踢死的会话；销毁
+// 后下一波走无常驻会话的常规路径。队列为空时完全不碰常驻会话。
+async function drainInsertQueue() {
+  const leftovers = insertQueue.drainAll()
+  if (leftovers.length === 0) return
+  if (parkStore.current()) {
+    console.log('[booking-service] 插入单条收尾：先销毁保留的常驻会话，再走日常路径')
+    parkStore.destroyCurrent()
+  }
+  for (const entry of leftovers) {
+    console.log(`[放号] 插入单条 收尾日常 ${insertLabel(entry.slot)}`)
+    try {
+      const r = await handleBook({ platform: entry.platform, slot: entry.slot })
+      if (r.success) console.log(`[放号] 插入单条 已订 ${insertLabel(entry.slot)}`)
+      else console.log(`[放号] 插入单条 失败 ${insertLabel(entry.slot)} ${r.message || ''}`)
+      entry.settle(r)
+    } catch (e) {
+      entry.settle({ success: false, message: e.message })
+    }
+  }
+}
+
 async function handleBook(body) {
   const { platform: platformName, slot } = body
   if (!platformName || !slot) {
@@ -275,6 +373,14 @@ async function handleBook(body) {
   const adapter = loadPlatform(platformName)
   if (!adapter) {
     return { success: false, message: `平台 ${platformName} 未找到` }
+  }
+
+  // PR #51：开抢（批量）进行中，同平台单条不走日常路径——日常路径的
+  // 按次登录会把开抢的常驻会话踢下线。改为入队挂起，等当前目标抢完，
+  // 由批次间隙用同一常驻会话顺手订掉（见 handleBookBatch 的 serveInsert）。
+  // 非开抢时段、异平台、平台不支持批量预热时，行为与此前完全一致。
+  if (batchRunning && batchPlatform === platformName && typeof adapter.bookPrepared === 'function') {
+    return enqueueBookInsert(platformName, slot, taskKey)
   }
 
   if (activeCount >= MAX_CONCURRENT) {
@@ -393,7 +499,32 @@ async function handleBookBatch(body) {
     }
 
     batchRunning = true
-    const result = await adapter.bookPrepared(parked, slots, platformConfig)
+    batchPlatform = platformName
+    // PR #51：批次间隙插入服务——批量循环每批之间调用一次，取走插入
+    // 队列队头一笔，用常驻会话（bookWithSession 由循环提供）订掉：
+    // 成功落本地记录并把结果回给挂起的单条请求，同时把 uid/结果带回
+    // 循环（同 uid 的待抢目标轮到时跳过记成功）；插入成败不影响批次。
+    const serveInsert = async (bookWithSession) => {
+      const entry = insertQueue.shift()
+      if (!entry) return null
+      const label = insertLabel(entry.slot, platformConfig)
+      try {
+        const r = await bookWithSession(entry.slot)
+        if (r.success) {
+          await appendBookedRecord(entry.platform, entry.slot, r.fee || null)
+          console.log(`[放号] 插入单条 已订 ${label}`)
+        } else {
+          console.log(`[放号] 插入单条 失败 ${label} ${r.message || ''}`)
+        }
+        entry.settle({ success: !!r.success, message: r.message, fee: r.fee || null })
+        return { uid: entry.slot.uid, success: !!r.success, message: r.message, fee: r.fee || null }
+      } catch (e) {
+        console.log(`[放号] 插入单条 失败 ${label} ${e.message}`)
+        entry.settle({ success: false, message: e.message })
+        return { uid: entry.slot.uid, success: false, message: e.message, fee: null }
+      }
+    }
+    const result = await adapter.bookPrepared(parked, slots, platformConfig, { serveInsert })
     // 逐个记录成功的预约（与单时段路径相同的存储格式）
     const bookedSlots = await storage.getBookedSlots()
     let changed = false
@@ -429,9 +560,13 @@ async function handleBookBatch(body) {
     return { success: false, message: e.message, results: slots.map(slot => ({ slot, success: false, message: e.message })) }
   } finally {
     batchRunning = false
+    batchPlatform = null
     // 批次结束收尾（成功/失败/异常都走）：会话保留续命 / 过期销毁 /
     // 已被回退路径销毁时只清登记（见 ./parked-session settleAfterBatch）
     parkStore.settleAfterBatch(parked)
+    // PR #51：插入队列里没轮到的单条在收尾时走日常路径订掉（不阻塞
+    // 批次结果回传 monitor；drainInsertQueue 内部逐笔 settle 挂起请求）
+    drainInsertQueue().catch(e => console.log('[booking-service] 插入单条收尾异常:', e.message))
   }
 }
 
@@ -505,6 +640,7 @@ const server = http.createServer(async (req, res) => {
         parkedCount: ps ? 1 : 0,
         parkedSession: ps ? { loginVerified: ps.loginVerified ?? null, preparedAt: ps.preparedAt, timeUrl: ps.timeUrl || null, parkedTarget: ps.parkedTarget || null, expireAt: ps.expireAt, batchesServed: ps.batchesServed } : null,
         batchRunning,
+        insertQueueSize: insertQueue.size(),
         lastSync
       })
     }
