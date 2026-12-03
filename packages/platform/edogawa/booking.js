@@ -633,12 +633,16 @@ function parseYen(text) {
 }
 
 /**
- * 日常预订共用导航（游客态，req 任意来源）：navigateToMonth → 定位目标
- * 日期所在周期 → SearchCondition 拉月视图 → 找目标 some cells（跨面拼接
- * 时段同时勾选多个面，一个 Next 打开合并时间页）→ SelectDays/Next →
- * 时间页路径（/user/... 形式）。确定性失败（设施不可用 / 日期在窗口外 /
- * 无空位 / Next 被拒）返回 { ok:false, message }，文案与原 bookSlot 逐字
- * 一致；网络等异常直接抛给调用方按技术失败处理。
+ * 日常预订共用导航（游客态，req 任意来源）：navigateToMonth → 先单日查询
+ * （DisplayTerm=1 日，与放号批次链 getBatchTimePageUrl 同一走法：模型小、
+ * 响应快，PR #37 实测整期导航占日常总耗时 78%）→ 找目标 some cells
+ * （跨面拼接时段同时勾选多个面，一个 Next 打开合并时间页）→
+ * SelectDays/Next → 时间页路径（/user/... 形式）。
+ * 单日路线拿不到时间页（无结果 / Next 失败）→ 回退整期查询（原路径）：
+ * 整期是权威口径，其结果决定最终成败。返回值带 fellBack 标记走的是
+ * 整期回退（供 PR #37 计时行标注）。确定性失败（设施不可用 / 日期在
+ * 窗口外 / 无空位 / Next 被拒）返回 { ok:false, message }，文案与原
+ * bookSlot 逐字一致；网络等异常直接抛给调用方按技术失败处理。
  */
 async function resolveDailyTimeUrl(req, slotData, scanDays, startOffset) {
   const nav = await navigateToMonth(req, [slotData.place], scanDays, startOffset)
@@ -649,34 +653,51 @@ async function resolveDailyTimeUrl(req, slotData, scanDays, startOffset) {
   if (!period) {
     return { ok: false, message: `未找到 ${slotData.place} ${dateKey} 的空位（目标日期在扫描窗口外）` }
   }
+  const toTimeUrl = timePath => (timePath.startsWith('.') ? '/user/' + timePath.slice(2) : timePath)
+  // 在一份视图模型里收集目标 some cells（与原实现同一口径：拼接序列
+  // 全取、无序列退到同设施同日任一面），最多 10 个
+  const collectCells = month => {
+    let cells = findSomeCells(month, slotData)
+    if (cells.length === 0) {
+      const legacy = findSomeCell(month, slotData)
+      if (legacy) cells = [legacy]
+    }
+    return cells.slice(0, 10)
+  }
+
+  // 1) 单日查询：只查目标日，模型与 Next 载荷都比整期小得多
+  try {
+    const day = await querySingleDay(req, formFields, token3, dateKey)
+    const dayCells = collectCells(day)
+    if (dayCells.length > 0) {
+      const timePath = await nextToTimePage(req, day, dayCells, formFields, token3, dateKey, SINGLE_DAY_TERM)
+      return { ok: true, timeUrl: toTimeUrl(timePath), fellBack: false }
+    }
+    console.log(`[edogawa] 日常导航单日查询无结果，回退整期查询（${slotData.place} ${dateKey}）`)
+  } catch (e) {
+    console.log(`[edogawa] 日常导航单日查询失败（${e.message}），回退整期查询（${slotData.place} ${dateKey}）`)
+  }
+
+  // 2) 整期查询（原路径）：单日路线没拿到时间页时回退到这里定论
   const { startDate, displayTerm } = period
   const month = await queryMonth(req, formFields, token3, startDate, displayTerm)
-  let someCells = findSomeCells(month, slotData)
+  const someCells = collectCells(month)
   if (someCells.length === 0) {
-    const legacy = findSomeCell(month, slotData)
-    if (!legacy) {
-      return { ok: false, message: `未找到 ${slotData.place} ${dateKey} 的空位（可能已被预约）` }
+    return { ok: false, message: `未找到 ${slotData.place} ${dateKey} 的空位（可能已被预约）`, fellBack: true }
+  }
+  let timePath
+  try {
+    timePath = await nextToTimePage(req, month, someCells, formFields, token3, startDate, displayTerm)
+  } catch (e) {
+    // 站点级拒绝（异常响应 / Result 非 Ok / 无时间页地址）维持原定论
+    // 语义（{ ok:false, message } 与原实现逐字一致）；网络等异常照旧
+    // 抛给调用方按技术失败处理
+    if (e.message.startsWith('Next ') || e.message === '未获得时间页地址') {
+      return { ok: false, message: e.message, fellBack: true }
     }
-    someCells = [legacy]
+    throw e
   }
-  if (someCells.length > 10) someCells = someCells.slice(0, 10)
-  const fd4 = buildNextPayload(month, someCells, formFields, token3, startDate, displayTerm)
-  const res = await req('/user/AvailabilityCheckApplySelectDays/Next', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: fd4.toString()
-  })
-  const nextBody = await res.text()
-  if (!nextBody.includes('Result')) {
-    return { ok: false, message: `Next 异常响应: ${nextBody.slice(0, 120)}` }
-  }
-  const nextInfo = JSON.parse(JSON.parse(nextBody))
-  if (nextInfo.Result !== 'Ok') {
-    return { ok: false, message: `Next 失败: ${JSON.stringify(nextInfo.Information)}` }
-  }
-  const timePath = nextInfo.Information?.MessageId || ''
-  if (!timePath) return { ok: false, message: '未获得时间页地址' }
-  return { ok: true, timeUrl: timePath.startsWith('.') ? '/user/' + timePath.slice(2) : timePath }
+  return { ok: true, timeUrl: toTimeUrl(timePath), fellBack: true }
 }
 
 /**
@@ -786,12 +807,13 @@ function buildRemainderSlots(slotData, selectedCells, platformConfig) {
  * = 未达，显示 -），totalMs 为全链总耗时，failLabel 为失败段名（成功
  * 传 null）。一行短日志，用户口径「尽可能短和易读」：
  *   [edogawa] [日常] 计时 导航8.2 登录1.3 选时2.1 校验0.0 验证1.0 提交0.9 总13.5
- * 失败时尾部带「失败@段名」。
+ * 失败时尾部带「失败@段名」。seg.navFallback 为真时导航段数字后加 *
+ * （如 导航12.2*），表示这单导航走了整期回退（单日查询没拿到时间页）。
  */
 function formatDailyTimingLine(seg, totalMs, failLabel) {
   const f = v => (v == null || !Number.isFinite(v) ? '-' : (v / 1000).toFixed(1))
   const s = seg || {}
-  let line = `[edogawa] [日常] 计时 导航${f(s.nav)} 登录${f(s.login)} 选时${f(s.hop)} 校验${f(s.coverage)} 验证${f(s.validate)} 提交${f(s.next)} 总${f(totalMs)}`
+  let line = `[edogawa] [日常] 计时 导航${f(s.nav)}${s.navFallback ? '*' : ''} 登录${f(s.login)} 选时${f(s.hop)} 校验${f(s.coverage)} 验证${f(s.validate)} 提交${f(s.next)} 总${f(totalMs)}`
   if (failLabel) line += ` 失败@${failLabel}`
   return line
 }
@@ -839,7 +861,7 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   // 分段计时（毫秒）：每单结束打一行 [日常] 计时 汇总（成功/失败都打，
   // 失败带失败段名）——纯打点，不改变任何判定与请求行为。
   const timingStartedAt = Date.now()
-  const seg = { nav: null, login: null, hop: null, coverage: null, validate: null, next: null }
+  const seg = { nav: null, navFallback: false, login: null, hop: null, coverage: null, validate: null, next: null }
   const logTiming = failLabel => console.log(formatDailyTimingLine(seg, Date.now() - timingStartedAt, failLabel))
 
   // 1. 游客态导航拿时间页地址（确定性失败直接成定论，与原流程一致）
@@ -853,6 +875,7 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
     return { outcome: 'technical', reason: `导航异常: ${e.message}` }
   }
   seg.nav = Date.now() - navStartedAt
+  seg.navFallback = !!(nav && nav.fellBack)
   if (!nav.ok) {
     logTiming('导航')
     return { outcome: 'final', result: { success: false, message: nav.message } }
