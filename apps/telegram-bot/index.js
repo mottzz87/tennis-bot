@@ -495,20 +495,17 @@ async function quickStatus(bot, chatId) {
 }
 
 // 预约记录（PR #39 起只列未来预约，近→远，/api/booked/schedule 已排序；
-// PR #42 再改版——用户看过 PR #41 的正文编号清单后拍板回到「每条一行全宽
-// 按钮」的原布局，但去掉金额与时长标注，并把取消按钮改成每 3 条插入一行）：
-// - 信息行：全宽单按钮，标签沿用原构成（🔔/🔕 状态 + 场馆 emoji + 短名 +
-//   面 + 完整日期 + 起止时间），不带金额（💰）与时长；全宽保证日期时间
-//   不被截断。回调仍是 try_del_（本地记录删除、二次确认），铃铛仅显示
-//   提醒开/关状态。
-// - 每 3 条信息行后插入一行取消按钮：该组内江户川条目的短标签
-//   「🚫 MM/DD 面」（回调仍是 cancel_site_ 官网真取消确认卡流程）；组内
-//   无江户川则不插行。市川条目只出现在信息行里。
-// - PR #44：组与组之间再插入一行分隔行（惰性按钮，回调 noop_sep 静默
-//   无动作），让取消行与下一组信息行不贴在一起；首组前、末组后不加，
-//   组内无江户川（无取消行）的组同样参与分隔。
-// - 条目多时按整组截断（Telegram 按钮上限，分隔行计入按钮数预算），
-//   取消按钮永不指向未显示条目。
+// PR #47 定版——取消功能换到原来铃铛按钮的位置上）：
+// - 每条预订一行全宽按钮，标签沿用 PR #42 构成但去掉铃铛图标（场馆
+//   emoji + 短名 + 面 + 完整日期 + 起止时间），不带金额（💰）与时长；
+//   全宽保证日期时间不被截断。
+// - 行本身就是取消入口：江户川条目回调 cancel_site_（PR #46 原地确认
+//   流程：该消息变确认卡 → 取消中反馈 → 成功刷新/失败 alert）；市川
+//   条目回调 cancel_na_，点按只弹「市川的预约无法在线取消」提示，绝不
+//   走江户川取消流。原 try_del_（删除本地记录）与独立 🚫 取消行、
+//   组间分隔行一并取消，本视图不再产生 try_del_ / noop_sep。
+// - 条目多时按 Telegram 按钮上限截断（一行一条 = 一条一个按钮），
+//   被截条数在正文注明。
 // 短日期："12.03（木）" → "12/03（木）"；dateDisplay 缺失时由 ISO date 生成。
 function shortRecordDate(d) {
   const disp = d.dateDisplay || formatDateDisplayFromIso(d.date) || d.date || ''
@@ -522,47 +519,32 @@ function shortRecordTag(d) {
   return court ? `${date} ${court}` : date
 }
 
-// 信息行标签："🔔 🏆 谷河内 B面 · 12.03（木） 19-21"（无金额、无时长）
+// 记录行标签："🏆 谷河内 B面 · 12.03（木） 19-21"（无铃铛、无金额、无时长）
 function formatRecordButtonLabel(d, platformConfig) {
   const meta = platformConfig.PLACE_MAP?.[d.place] || {}
   const placeShort = (meta.short || d.place || '').trim()
   const court = displayCourt(d)
   const t = formatTimeDisplay(d.time || `${d.start}-${d.end}`)
   const date = d.dateDisplay || formatDateDisplayFromIso(d.date) || d.date || ''
-  const bell = d.reminderEnabled === false ? '🔕' : '🔔'
-  return `${bell} ${meta.emoji || '🎾'} ${placeShort} ${court} · ${date} ${t}`
+  return `${meta.emoji || '🎾'} ${placeShort} ${court} · ${date} ${t}`
 }
 
-// 组间分隔行标签（纯视觉分隔，回调 noop_sep 静默无动作）
-const RECORD_GROUP_SEPARATOR = '┄┄┄┄┄┄'
-
-// 组装按钮：每 3 条一组（信息行全宽 + 组尾一行取消按钮），组与组之间
-// 插入一行分隔行；按钮总数逼近 Telegram 上限时按整组截断（分隔行计入
-// 预算），被截条数由调用方在正文说明。
+// 组装按钮：一行一条全宽按钮，行本身即取消入口——江户川走 cancel_site_
+// （官网真取消确认流），市川走 cancel_na_（点按只弹无法在线取消提示）。
+// 一条一个按钮，按钮总数逼近 Telegram 上限（96）时截断，被截条数由
+// 调用方在正文说明。
 async function buildFutureBookedButtons(list) {
   const rows = []
   let included = 0
-  let btnCount = 0
-  for (let g = 0; g < list.length; g += 3) {
-    const group = list.slice(g, g + 3)
-    const groupRows = []
-    const cancelBtns = []
-    for (const d of group) {
-      const pc = await getPlatformConfig(d.platform)
-      groupRows.push([{ text: formatRecordButtonLabel(d, pc), callback_data: `try_del_${slotToken(d.ucode)}` }])
-      if (d.platform === 'edogawa') {
-        cancelBtns.push({ text: `🚫 ${shortRecordTag(d)}`, callback_data: `cancel_site_${slotToken(d.ucode)}` })
-      }
-    }
-    if (cancelBtns.length) groupRows.push(cancelBtns)
-    const groupBtns = groupRows.reduce((n, r) => n + r.length, 0)
-    // 非首组之前要加一行分隔行，分隔按钮同样计入 96 上限预算
-    const sepBtns = included > 0 ? 1 : 0
-    if (included > 0 && btnCount + sepBtns + groupBtns > 96) break
-    if (sepBtns) rows.push([{ text: RECORD_GROUP_SEPARATOR, callback_data: 'noop_sep' }])
-    rows.push(...groupRows)
-    btnCount += sepBtns + groupBtns
-    included += group.length
+  for (const d of list) {
+    if (included >= 96) break
+    const pc = await getPlatformConfig(d.platform)
+    const isEdo = d.platform === 'edogawa'
+    rows.push([{
+      text: formatRecordButtonLabel(d, pc),
+      callback_data: isEdo ? `cancel_site_${slotToken(d.ucode)}` : `cancel_na_${slotToken(d.ucode)}`
+    }])
+    included++
   }
   return { buttons: rows, included }
 }
@@ -577,12 +559,9 @@ async function buildFutureBookedView(limit = Infinity, notice = '') {
   if (slots.length === 0) return null
   const list = slots.slice(0, limit)
   const { buttons, included } = await buildFutureBookedButtons(list)
-  const shown = list.slice(0, included)
-  const hasEdo = shown.some(d => d.platform === 'edogawa')
   const notes = []
   if (notice) notes.push(notice)
-  if (hasEdo) notes.push('江户川的预约可点「🚫 取消预约」在官网真取消')
-  notes.push('🔔/🔕 为提醒状态，点按删除本地记录（会二次确认）')
+  notes.push('点江户川的行即可「🚫 取消预约」（官网真取消）；市川的预约无法在线取消')
   if (included < list.length) notes.push(`…另有 ${list.length - included} 条未显示`)
   const text = `📚 预约记录（未来 ${included}/${slots.length} 条）\n━━━━━━━━━━━━━━\n${notes.join('\n')}`
   return { text, buttons, included, total: slots.length }
@@ -602,7 +581,7 @@ async function sendFutureBooked(bot, chatId, limit = Infinity) {
 }
 
 // 把指定消息原地重渲染为预约记录列表（PR #46：取消确认卡的「返回」与
-// 执行收尾共用——按当前数据重渲染，含分组与分隔行布局）。
+// 执行收尾共用——按当前数据重渲染为 PR #47 的单消息全量列表）。
 async function renderFutureBookedInPlace(bot, chatId, messageId, notice = '') {
   const view = await buildFutureBookedView(Infinity, notice)
   if (!view) {
@@ -1321,7 +1300,7 @@ function registerHandlers(bot) {
       return
     }
 
-    // --- 预约记录组间分隔行（纯视觉，静默无动作） ---
+    // --- 预约记录组间分隔行（PR #47 起本视图不再产生；仅兼容历史消息） ---
     if (data === 'noop_sep') {
       await bot.answerCallbackQuery(query.id)
       return
@@ -1467,6 +1446,7 @@ function registerHandlers(bot) {
     }
   
     // --- Try delete record (first click) ---
+    // PR #47 起预约记录视图不再产生 try_del_；处理器保留，兼容历史消息上的旧按钮。
     if (data.startsWith('try_del_')) {
       const ucode = data.replace('try_del_', '')
       const rows = query.message.reply_markup?.inline_keyboard || []
@@ -1521,6 +1501,13 @@ function registerHandlers(bot) {
       return
     }
   
+    // --- 市川预约行（PR #47）：不支持在线取消，点按如实弹窗提示 ---
+    // 绝不静默无反应，更不走江户川的 cancel_site_ 取消流。
+    if (data.startsWith('cancel_na_')) {
+      await bot.answerCallbackQuery(query.id, { text: '⚠️ 市川的预约无法在线取消', show_alert: true })
+      return
+    }
+
     // --- 官网真取消（江户川）：出确认卡（PR #46 原地变身优先） ---
     if (data.startsWith('cancel_site_')) {
       const token = data.replace('cancel_site_', '')
