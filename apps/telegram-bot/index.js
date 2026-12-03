@@ -16,7 +16,7 @@ const { spawn } = require('child_process')
 const path = require('path')
 const TelegramBot = require('node-telegram-bot-api')
 const { formatSlotText, formatReminderButtonLabel, displayCourt, escapeMarkdown } = require('@tennis-bot/notifier')
-const { parseSlotStartDateTimeSafe, parseSlotDayKey, formatTimeDisplay, toMinutes, slotToken } = require('@tennis-bot/utils')
+const { parseSlotStartDateTimeSafe, parseSlotDayKey, formatTimeDisplay, formatDateDisplayFromIso, toMinutes, slotToken } = require('@tennis-bot/utils')
 const readline = require('readline')
 
 // 时段总小时数：优先 duration（分钟），缺省时按起止时间推算
@@ -494,27 +494,64 @@ async function quickStatus(bot, chatId) {
   }
 }
 
-// 预约记录（PR #39 起）：只列未来预约（近→远，/api/booked/schedule 已排序）。
-// 每条保留原信息按钮（点按走本地记录删除的二次确认）；江户川条目额外带
-// 「🚫 取消预约」——那是官网真取消（整条、不可逆），点后先出确认卡，
-// 确认才提交（见 cancel_site_/cancel_go_ 回调）。
-async function buildFutureBookedButtons(list) {
-  return Promise.all(list.map(async d => {
+// 预约记录（PR #39 起只列未来预约，近→远，/api/booked/schedule 已排序；
+// PR #41 改版布局）：信息进正文编号清单（一行一条、完整可读），按钮只做
+// 动作且改短标签网格（一行 3 个）——铃铛组（全部条目，回调仍是 try_del_
+// 本地记录删除二次确认，铃铛仅显示提醒开/关状态）与取消组（仅江户川，
+// 回调仍是 cancel_site_ 官网真取消确认卡流程）。回调语义与改版前完全一致。
+// 短日期："12.03（木）" → "12/03（木）"；dateDisplay 缺失时由 ISO date 生成。
+function shortRecordDate(d) {
+  const disp = d.dateDisplay || formatDateDisplayFromIso(d.date) || d.date || ''
+  return String(disp).replace(/^(\d{1,2})\.(\d{2})/, '$1/$2')
+}
+
+// 按钮短标识："12/03 B面"
+function shortRecordTag(d) {
+  const date = shortRecordDate(d).replace(/（.*$/, '')
+  const court = displayCourt(d)
+  return court ? `${date} ${court}` : date
+}
+
+// 正文清单一行："1. 12/03（木）19-21 谷河内 B面 ¥1560"（无费用则省略金额）
+function formatBookedListLine(d, idx, platformConfig) {
+  const meta = platformConfig.PLACE_MAP?.[d.place] || {}
+  const placeShort = (meta.short || d.place || '').trim()
+  const court = displayCourt(d)
+  const t = formatTimeDisplay(d.time || `${d.start}-${d.end}`)
+  const fee = Number(d.totalFee) > 0 ? ` ¥${d.totalFee}` : ''
+  return `${idx + 1}. ${shortRecordDate(d)}${t} ${placeShort} ${court}${fee}`
+}
+
+function chunkButtons(btns, perRow = 3) {
+  const rows = []
+  for (let i = 0; i < btns.length; i += perRow) rows.push(btns.slice(i, i + perRow))
+  return rows
+}
+
+// 组装正文清单 + 按钮网格；正文超 Telegram 上限时按条截断（正文与按钮
+// 始终同批条目，不错位），被截条数由调用方在脚注说明。
+async function buildFutureBookedView(list) {
+  const lines = []
+  const bellBtns = []
+  const cancelBtns = []
+  let included = 0
+  for (let i = 0; i < list.length; i++) {
+    const d = list[i]
     const pc = await getPlatformConfig(d.platform)
-    const meta = pc.PLACE_MAP?.[d.place] || {}
-    const placeShort = (meta.short || d.place || '').trim()
-    const court = displayCourt(d)
-    const t = formatTimeDisplay(d.time || `${d.start}-${d.end}`)
-    const date = d.dateDisplay || d.date
+    const line = formatBookedListLine(d, i, pc)
+    // 头（2 行）+ 已收行 + 本行 + 脚注（≤3 行）的粗略上限，留足余量
+    if (included > 0 && lines.join('\n').length + line.length > 3600) break
+    lines.push(line)
+    included++
+    const tag = shortRecordTag(d)
     const bell = d.reminderEnabled === false ? '🔕' : '🔔'
-    const fee = d.totalFee ? ` 💰${d.totalFee}` : ''
-    const info = `${bell} ${meta.emoji || '🎾'} ${placeShort} ${court} · ${date} ${t}${fee}`
-    const row = [{ text: info, callback_data: `try_del_${slotToken(d.ucode)}` }]
+    bellBtns.push({ text: `${bell} ${tag}`, callback_data: `try_del_${slotToken(d.ucode)}` })
     if (d.platform === 'edogawa') {
-      row.push({ text: '🚫 取消预约', callback_data: `cancel_site_${slotToken(d.ucode)}` })
+      cancelBtns.push({ text: `🚫 ${tag}`, callback_data: `cancel_site_${slotToken(d.ucode)}` })
     }
-    return row
-  }))
+  }
+  const buttons = [...chunkButtons(bellBtns), ...chunkButtons(cancelBtns)]
+  return { lines, buttons, included }
 }
 
 async function sendFutureBooked(bot, chatId, limit) {
@@ -525,10 +562,15 @@ async function sendFutureBooked(bot, chatId, limit) {
     return
   }
   const list = slots.slice(0, limit)
-  const buttons = await buildFutureBookedButtons(list)
-  const hasEdo = list.some(d => d.platform === 'edogawa')
+  const { lines, buttons, included } = await buildFutureBookedView(list)
+  const shown = list.slice(0, included)
+  const hasEdo = shown.some(d => d.platform === 'edogawa')
+  const foot = []
+  if (hasEdo) foot.push('江户川的预约可点「🚫 取消预约」在官网真取消')
+  foot.push('🔔/🔕 为提醒状态，点按删除本地记录（会二次确认）')
+  if (included < list.length) foot.push(`…另有 ${list.length - included} 条未显示`)
   await bot.sendMessage(chatId,
-    `📚 预约记录（未来 ${list.length}/${slots.length} 条）\n━━━━━━━━━━━━━━${hasEdo ? '\n江户川的预约可点「🚫 取消预约」在官网真取消' : ''}`,
+    `📚 预约记录（未来 ${list.length}/${slots.length} 条）\n━━━━━━━━━━━━━━\n${lines.join('\n')}\n━━━━━━━━━━━━━━\n${foot.join('\n')}`,
     { reply_markup: { inline_keyboard: buttons } }
   )
 }
