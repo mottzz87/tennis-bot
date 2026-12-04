@@ -640,6 +640,7 @@ const server = http.createServer(async (req, res) => {
         parkedCount: ps ? 1 : 0,
         parkedSession: ps ? { loginVerified: ps.loginVerified ?? null, preparedAt: ps.preparedAt, timeUrl: ps.timeUrl || null, parkedTarget: ps.parkedTarget || null, expireAt: ps.expireAt, batchesServed: ps.batchesServed } : null,
         batchRunning,
+        cancelRunning,
         insertQueueSize: insertQueue.size(),
         lastSync
       })

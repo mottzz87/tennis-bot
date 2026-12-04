@@ -18,6 +18,7 @@ const TelegramBot = require('node-telegram-bot-api')
 const { formatSlotText, formatReminderButtonLabel, displayCourt, escapeMarkdown } = require('@tennis-bot/notifier')
 const { parseSlotStartDateTimeSafe, parseSlotDayKey, formatTimeDisplay, formatDateDisplayFromIso, toMinutes, slotToken } = require('@tennis-bot/utils')
 const readline = require('readline')
+const { createPollingErrorLogger } = require('./polling-errors')
 
 // 时段总小时数：优先 duration（分钟），缺省时按起止时间推算
 function slotHours(d) {
@@ -146,9 +147,14 @@ if (botTokens.length === 0) {
 }
 
 const botByToken = new Map()
+// polling_error 必须注册监听：node-telegram-bot-api 在无监听时自己
+// console.error 输出（无时间戳、不可回溯，曾刷出 33k 行错误日志）；
+// 注册后由共用的汇总 logger 接管（同类错误窗口内只打一行，见 polling-errors.js）
+const pollingErrorLogger = createPollingErrorLogger()
 for (const token of botTokens) {
   const b = new TelegramBot(token, { polling: true })
   b._token = token
+  b.on('polling_error', pollingErrorLogger)
   botByToken.set(token, b)
 }
 const bots = [...botByToken.values()]
@@ -998,7 +1004,25 @@ function registerHandlers(bot) {
     const statusMessage = statusMsg?.message_id
       ? { chatId: msg.chat.id, messageId: statusMsg.message_id }
       : undefined
-    await monitorApi('POST', '/api/run', { platforms, statusMessage })
+    const res = await monitorApi('POST', '/api/run', { platforms, statusMessage })
+    // 忙碌排队回执（PR #54）：monitor 没立即执行而是排队时，把状态消息
+    // 原地改成「已排队」；未排队时什么都不做，仍由 monitor 按 PR #53
+    // 生命周期收尾这条消息（真正开扫时 monitor 会把排队消息改回
+    // 「正在抓取」文案并建组，bot 侧不用管）
+    if (res.data?.queued) {
+      const text = res.data?.duplicate
+        ? `⏳ *已排队*\n━━━━━━━━━━━━━━\n已有一次扫描在排队，全部任务完成后自动执行`
+        : `⏳ *已排队*\n━━━━━━━━━━━━━━\n当前有任务在执行（${(res.data?.reasons || []).join('、') || '系统忙'}），已排队，完成后自动扫描`
+      try {
+        await bot.editMessageText(text, {
+          chat_id: msg.chat.id,
+          message_id: statusMsg.message_id,
+          parse_mode: 'Markdown'
+        })
+      } catch (e) {
+        console.log('[telegram-bot] /run 排队回执改文案失败:', e.message)
+      }
+    }
   })
 
   // 放号指定抢单（PR #34）：/pool 即时查看已存候选池（带 🎯 指定按钮，PR #40）；/targets 查看当前指定名单

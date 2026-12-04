@@ -58,6 +58,10 @@ class EdogawaAdapter {
   constructor(baseUrl) {
     this._baseUrl = (baseUrl || '').replace(/\/+$/, '')
     this.rawCells = []   // 最近一次扫描合并前的原始小时格，见 _scan
+    // 跨轮批次失败计数（PR #54 ①）：适配器是 loader 单例，跨轮持久。
+    // 扫描期间只读不写（两分片并发安全），统一在 _scan 的 allSettled 之后归约写入。
+    this._batchStreaks = new Map()   // batchKey -> { count, alerted }
+    this.lastBatchReport = { holes: [], chronicNew: [] }
   }
 
   get name() {
@@ -65,6 +69,7 @@ class EdogawaAdapter {
   }
 
   async fetchSlots(platformConfig, options = {}) {
+    this.lastBatchReport = { holes: [], chronicNew: [] }
     if (!this._baseUrl) {
       console.log('[edogawa] BASE_URL 未配置，跳过')
       return []
@@ -95,6 +100,7 @@ class EdogawaAdapter {
       // catch 并保留原状态），本轮作废即可。
       console.log(`[edogawa] 扫描失败: ${e.message}`)
       this.rawCells = []
+      this.lastBatchReport = { holes: [], chronicNew: [] }
       throw e
     }
   }
@@ -132,6 +138,39 @@ class EdogawaAdapter {
     const failed = settled.find(r => r.status === 'rejected')
     if (failed) throw failed.reason
     const parts = settled.map(r => r.value)
+    // PR #54 ①：批次失败 streak 归约（_scanSession 扫描期间只读 streaks，
+    // 统一在这里、allSettled 落定且无分片抛错后写入，避免两分片并发写 Map）。
+    {
+      const holes = []
+      const chronicNew = []
+      const seenKeys = new Set()
+      for (const part of parts) {
+        for (const br of part.batchResults || []) {
+          seenKeys.add(br.key)
+          if (br.mainOk || br.mopUpOk) {
+            this._batchStreaks.delete(br.key)
+            continue
+          }
+          const prev = this._batchStreaks.get(br.key) || { count: 0, alerted: false }
+          const count = prev.count + 1
+          let alerted = !!prev.alerted
+          if (br.mopUpAttempted) holes.push({ key: br.key, pairs: br.pairs })
+          if (count >= 3 && !alerted) {
+            alerted = true
+            chronicNew.push({ key: br.key, pairs: br.pairs, count })
+          }
+          this._batchStreaks.set(br.key, { count, alerted })
+        }
+      }
+      // 全量轮顺带修剪本轮未出现的 streak 键（防 Map 残留）；
+      // 定向/周末限定轮只查子集，未出现不等于已恢复，不修剪。
+      if (!options.releaseMonth && !options.weekendOnly) {
+        for (const k of [...this._batchStreaks.keys()]) {
+          if (!seenKeys.has(k)) this._batchStreaks.delete(k)
+        }
+      }
+      this.lastBatchReport = { holes, chronicNew }
+    }
     // 定向扫描无匹配期：各分片 periodCount 均为 0，与单 session 时一样直接返回 []
     if (parts.every(p => p.periodCount === 0)) return []
     const slots = parts.flatMap(p => p.slots)
@@ -184,6 +223,8 @@ class EdogawaAdapter {
     const slots = []
     const BATCH = 10
     let someTotal = 0
+    const batchResults = []
+    const failedBatches = []   // { period, batch, index, br }，主轮失败批次，待补跑判定
     for (const p of periodsToScan) {
       const month = await queryMonth(req, formFields, token3, p.startDate, p.displayTerm, { throwOnError: true })
       let cells = collectSomeCells(month, p.startDate, p.endDate)
@@ -200,42 +241,132 @@ class EdogawaAdapter {
       someTotal += cells.length
       for (let i = 0; i < cells.length; i += BATCH) {
         const batch = cells.slice(i, i + BATCH)
-        const fd4 = buildNextPayload(month, batch, formFields, token3, p.startDate, p.displayTerm)
-        let res
-        try {
-          res = await req('/user/AvailabilityCheckApplySelectDays/Next', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: fd4.toString()
-          })
-        } catch (e) {
-          console.log(`[edogawa]${tag} Next 请求失败 (${p.startDate}, ${i}): ${e.message}`)
-          continue
+        const br = {
+          key: batchKeyOf(p.startDate, batch),
+          pairs: dedupPairs(batch),
+          mainOk: false,
+          mopUpAttempted: false,
+          mopUpOk: false
         }
-        const nextBody = await res.text()
-        if (!nextBody.includes('Result')) {
-          console.log(`[edogawa]${tag} Next 异常响应 (${p.startDate}): ${nextBody.slice(0, 120)}`)
-          continue
-        }
-        const nextInfo = JSON.parse(JSON.parse(nextBody))
-        if (nextInfo.Result !== 'Ok') {
-          console.log(`[edogawa]${tag} Next 批次失败 (${p.startDate}, ${i}): ${JSON.stringify(nextInfo.Information)}`)
-          continue
-        }
-        const timeUrl = nextInfo.Information?.MessageId || ''
-        if (!timeUrl) continue
-        let timeHtml
-        try {
-          res = await req(timeUrl.startsWith('.') ? '/user/' + timeUrl.slice(2) : timeUrl)
-          timeHtml = await res.text()
-        } catch (e) {
-          console.log(`[edogawa]${tag} 时间页请求失败: ${e.message}`)
-          continue
-        }
-        slots.push(...parseTimePage(timeHtml))
+        batchResults.push(br)
+        const r = await this._runBatch(req, month, batch, formFields, token3, p, tag, i)
+        br.mainOk = r.ok
+        if (r.ok) slots.push(...r.slots)
+        else failedBatches.push({ period: p, batch, index: i, br })
       }
     }
-    return { slots, someTotal, selectedCount: selected.length, periodCount: periodsToScan.length }
+
+    // PR #54 ① 补跑：主轮失败且「上轮 streak + 1 >= 2」（即连续第 2 轮起失败）的
+    // 批次进本轮补跑队列，主采集完成后、结果返回前补跑。本方法内只读 streaks
+    // （两分片并发安全），计数归约统一在 _scan 做。
+    for (const fb of failedBatches) {
+      const prevCount = this._batchStreaks.get(fb.br.key)?.count || 0
+      if (prevCount + 1 < 2) continue
+      fb.br.mopUpAttempted = true
+      const p = fb.period
+      for (let n = 1; n <= 2; n++) {
+        if (n > 1) await new Promise(r => setTimeout(r, 1000))
+        let ok = false
+        let mopSlots = []
+        try {
+          // 每次补跑先刷新该期 session 模型（Next 模型必须匹配当前 SearchCondition）
+          const newMonth = await queryMonth(req, formFields, token3, p.startDate, p.displayTerm, { throwOnError: true })
+          let cells2 = collectSomeCells(newMonth, p.startDate, p.endDate)
+          if (options.weekendOnly) {
+            cells2 = cells2.filter(c => isWeekendOrHoliday({ date: String(c.cell?.UseDate || '').slice(0, 10) }))
+          }
+          const keySet = new Set(fb.batch.map(cellKeyOf))
+          const matched = cells2.filter(c => keySet.has(cellKeyOf(c)))
+          if (matched.length === 0) {
+            // 原批次 cells 已消失（被订走/状态变化）：无可补，视为补跑成功、slots 为空
+            ok = true
+          } else {
+            const rr = await this._runBatch(req, newMonth, matched, formFields, token3, p, tag, fb.index)
+            ok = rr.ok
+            mopSlots = rr.slots
+          }
+        } catch (e) {
+          // queryMonth 刷新失败 = 本次补跑失败（_runBatch 内部失败已记日志，不抛）
+          ok = false
+        }
+        console.log(`[edogawa]${tag} 补跑批次 (${p.startDate}, ${fb.index}) 第${n}次：${ok ? '成功' : '失败'}`)
+        if (ok) {
+          fb.br.mopUpOk = true
+          slots.push(...mopSlots)
+          break
+        }
+      }
+    }
+    return { slots, someTotal, selectedCount: selected.length, periodCount: periodsToScan.length, batchResults }
+  }
+
+  // 单批执行：buildNextPayload → POST Next → 校验 Result → GET 时间页 → parseTimePage。
+  // 任一步失败记日志并返回 { ok: false, slots: [] }（吸收，不抛、不整轮作废），
+  // 由主循环的 streak/补跑机制兜底（PR #54 ①）。
+  // 注：parseTimePage 抛错在此 catch 记为批次失败——这是有意的行为收敛：
+  // 主循环原现状是 parseTimePage 抛错整轮作废，现改为只丢该批、走 streak/补跑。
+  // `if (!timeUrl)` 的静默跳过同样记为批次失败。
+  async _runBatch(req, month, batch, formFields, token3, period, tag, batchIndex = 0) {
+    const i = batchIndex
+    let fd4
+    try {
+      fd4 = buildNextPayload(month, batch, formFields, token3, period.startDate, period.displayTerm)
+    } catch (e) {
+      console.log(`[edogawa]${tag} Next 批次失败 (${period.startDate}, ${i}): ${e.message}`)
+      return { ok: false, slots: [] }
+    }
+    let res
+    try {
+      res = await req('/user/AvailabilityCheckApplySelectDays/Next', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: fd4.toString()
+      })
+    } catch (e) {
+      console.log(`[edogawa]${tag} Next 请求失败 (${period.startDate}, ${i}): ${e.message}`)
+      return { ok: false, slots: [] }
+    }
+    let nextBody
+    try {
+      nextBody = await res.text()
+    } catch (e) {
+      console.log(`[edogawa]${tag} Next 请求失败 (${period.startDate}, ${i}): ${e.message}`)
+      return { ok: false, slots: [] }
+    }
+    if (!nextBody.includes('Result')) {
+      console.log(`[edogawa]${tag} Next 异常响应 (${period.startDate}): ${nextBody.slice(0, 120)}`)
+      return { ok: false, slots: [] }
+    }
+    let nextInfo
+    try {
+      nextInfo = JSON.parse(JSON.parse(nextBody))
+    } catch (e) {
+      console.log(`[edogawa]${tag} Next 异常响应 (${period.startDate}): ${nextBody.slice(0, 120)}`)
+      return { ok: false, slots: [] }
+    }
+    if (nextInfo.Result !== 'Ok') {
+      console.log(`[edogawa]${tag} Next 批次失败 (${period.startDate}, ${i}): ${JSON.stringify(nextInfo.Information)}`)
+      return { ok: false, slots: [] }
+    }
+    const timeUrl = nextInfo.Information?.MessageId || ''
+    if (!timeUrl) {
+      console.log(`[edogawa]${tag} Next 批次失败 (${period.startDate}, ${i}): 时间页地址缺失`)
+      return { ok: false, slots: [] }
+    }
+    let timeHtml
+    try {
+      res = await req(timeUrl.startsWith('.') ? '/user/' + timeUrl.slice(2) : timeUrl)
+      timeHtml = await res.text()
+    } catch (e) {
+      console.log(`[edogawa]${tag} 时间页请求失败: ${e.message}`)
+      return { ok: false, slots: [] }
+    }
+    try {
+      return { ok: true, slots: parseTimePage(timeHtml) }
+    } catch (e) {
+      console.log(`[edogawa]${tag} 时间页解析失败 (${period.startDate}, ${i}): ${e.message}`)
+      return { ok: false, slots: [] }
+    }
   }
 
   async book(slotData, platformConfig) {
@@ -281,6 +412,41 @@ function splitTargetGroups(targets) {
   return groups
 }
 
+// 批次标识（PR #54 ①）：与 flow.collectSomeCells 的去重键同口径。
+// 条目缺 facility/row/cell 时（测试桩异形条目）用可选链兜底拼
+// entry.place/periodStart/date，绝不抛错。
+function cellKeyOf(entry) {
+  const facilityCode = entry?.facility?.FacilityCode ?? entry?.place ?? ''
+  const groupCode = entry?.row?.DisplayGroupCode ?? entry?.periodStart ?? ''
+  const dateRaw = entry?.cell?.UseDate ?? entry?.date ?? entry?.periodStart ?? ''
+  return `${facilityCode}|${groupCode}|${String(dateRaw).slice(0, 10)}`
+}
+
+function batchKeyOf(periodStart, batch) {
+  return `${periodStart}|${(batch || []).map(cellKeyOf).join(',')}`
+}
+
+function cellPairOf(entry) {
+  return {
+    place: entry?.facility?.FacilityName ?? entry?.place ?? '',
+    date: String(entry?.cell?.UseDate ?? entry?.date ?? entry?.periodStart ?? '').slice(0, 10)
+  }
+}
+
+// batch 的 cellPairOf 数组（按 place|date 去重）
+function dedupPairs(batch) {
+  const seen = new Set()
+  const out = []
+  for (const entry of batch || []) {
+    const pair = cellPairOf(entry)
+    const k = `${pair.place}|${pair.date}`
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push(pair)
+  }
+  return out
+}
+
 // ms → "40s" / "1m20s"
 function formatElapsed(ms) {
   const s = Math.round(ms / 1000)
@@ -289,4 +455,4 @@ function formatElapsed(ms) {
   return m > 0 ? `${m}m${String(rem).padStart(2, '0')}s` : `${s}s`
 }
 
-module.exports = { create, splitTargetGroups }
+module.exports = { create, splitTargetGroups, cellKeyOf, batchKeyOf, cellPairOf }

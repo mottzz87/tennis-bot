@@ -114,13 +114,21 @@ function resolveDesignatedGrabList(designated, poolSlots) {
 //   注意：以「完整可订集合」为准，绝不用候选池成员资格判定——池子有
 //   goodDays 过滤与分片冻结，仍可订的条目也可能不在池子里，会误伤。
 // - uncovered：本轮没覆盖该条目 → 不判定（计数不变）。
+// - holes（PR #54）：扫描批次补跑后仍失败的 (place, date) 区域 = 本轮「未知」，
+//   命中条目一律 uncovered——未知≠缺席，缺席计数不推进也不清零（与周末限定
+//   的 uncovered 同语义）。holes 形如 Set<'place|date'> 或 [{place, date}]。
 // 返回 Map<ucode, 'present' | 'absent' | 'uncovered'>
-function judgeDesignatedSync(targets, availableUcodes, { weekendOnly = false } = {}) {
+function judgeDesignatedSync(targets, availableUcodes, { weekendOnly = false, holes = null } = {}) {
   const avail = availableUcodes instanceof Set ? availableUcodes : new Set(availableUcodes || [])
+  const holeSet = holes instanceof Set
+    ? holes
+    : (Array.isArray(holes) ? new Set(holes.map(h => `${h.place}|${h.date}`)) : null)
   const verdicts = new Map()
   for (const t of targets || []) {
     if (!t || !t.ucode) continue
-    if (weekendOnly && !isWeekendOrHoliday(t)) {
+    if (holeSet && holeSet.has(`${t.place}|${t.date}`)) {
+      verdicts.set(t.ucode, 'uncovered')
+    } else if (weekendOnly && !isWeekendOrHoliday(t)) {
       verdicts.set(t.ucode, 'uncovered')
     } else if (avail.has(t.ucode)) {
       verdicts.set(t.ucode, 'present')

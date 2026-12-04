@@ -62,6 +62,7 @@ const {
 const { createTransitionTracker, formatDurationShort } = require('@tennis-bot/utils/log-timestamp')
 const { fetchBearDayBlocks } = require('./tennisbear')
 const { createManualRunStatusRegistry } = require('./manual-run-status')
+const { createDeferredRunStore } = require('./run-guard')
 const { notifyBookingConfigReload } = require('./booking-notify')
 const {
   ReleaseTargetStore, buildCandidatePool, sortDesignatedTargets, resolveDesignatedGrabList,
@@ -84,6 +85,9 @@ const releaseTargetStore = new ReleaseTargetStore({ dir: DATA_DIR })
 
 // 窗口前同步清理的缺席计数（PR #52）：内存态，重启清零（安全方向）
 const designatedAbsenceTracker = new DesignatedAbsenceTracker()
+
+// /run 忙碌排队登记（PR #54）：全局只保留一个待执行手动扫描，排空后自动开扫
+const deferredRunStore = createDeferredRunStore()
 
 // ========================
 // Telegram Bot（仅发送，不 polling）
@@ -401,6 +405,18 @@ function placeMeta(place) {
   return pc.PLACE_MAP?.[place] || {}
 }
 function placeShort(place) { return placeMeta(place).short || place }
+
+// 场馆短名 + 面名拼接（PR #54 去重）：官网自带前缀形 court（西葛西テニスＥ面 /
+// ランドテニスＣ面 / 水辺テニスＤ面）已自带场馆标识，再叠短名前缀会拼出
+// 「西葛西西葛西テニスＥ面」「江户川ランドテニスＣ面」式乱码——court 已含
+// テニス 或以短名/全名开头时直接用 court 本身；裸面名（Ｂ面等）才拼短名。
+function formatPlaceCourt(place, court) {
+  const s = placeShort(place)
+  const c = String(court || '')
+  if (!c) return s
+  if (c.includes('テニス') || c.startsWith(s) || (place && c.startsWith(place))) return c
+  return `${s}${c}`
+}
 function placeEmoji(place) { return placeMeta(place).emoji || '🎾' }
 
 // "查看空位"按钮对应的推送快照：点击只显示本次推送的 slot，而不是场地当前全部空位
@@ -1224,7 +1240,7 @@ function releaseMilestone(name, text) {
 }
 // 逐目标短标签：短场馆名+面 月-日 时段（如「谷河内Ｂ面 01-15 12:00-14:00」）
 function milestoneSlotLabel(t) {
-  return `${placeShort(t.place)}${t.court || ''} ${String(t.date || '').slice(5)} ${t.time || ''}`
+  return `${formatPlaceCourt(t.place, t.court)} ${String(t.date || '').slice(5)} ${t.time || ''}`
 }
 // 模式进出只在切换时打一行（不每轮刷屏）：周末限定扫描按平台跟踪，静默窗口全局一个
 const weekendScanModeTrackers = new Map() // platform -> createTransitionTracker
@@ -1376,12 +1392,12 @@ function refreshReleasePoolFromScan(name, filtered, enriched, weekendScan) {
 // （不计入 grabProgress 的 taken）。按用户定版不发任何 Telegram 通知，
 // 只记日志；移除后即使时段再空出来也只回池子、不自动恢复指定。
 // 开抢前复核剔除（PR #50）仍是最后兜底，本函数不替代它。
-function syncRemoveTakenDesignated(name, filtered, weekendScan) {
+function syncRemoveTakenDesignated(name, filtered, weekendScan, holes = null) {
   const releaseMonth = getReleaseMonthPrefix()
   const designated = releaseTargetStore.list(releaseMonth)
     .filter(t => (t.platform || name) === name)
   const availableUcodes = new Set((filtered || []).map(d => d.ucode))
-  const verdicts = judgeDesignatedSync(designated, availableUcodes, { weekendOnly: !!weekendScan })
+  const verdicts = judgeDesignatedSync(designated, availableUcodes, { weekendOnly: !!weekendScan, holes })
   const due = designatedAbsenceTracker.observe(designated, verdicts)
   const removed = []
   for (const ucode of due) {
@@ -1391,7 +1407,7 @@ function syncRemoveTakenDesignated(name, filtered, weekendScan) {
     if (archived) removed.push(archived)
   }
   if (removed.length) {
-    console.log(`[放号指定] ${name} 同步移除已被预订的指定 ${removed.length} 条（连续两轮确认）：${removed.map(t => `${t.dateDisplay || t.date} ${t.time || ''} ${placeShort(t.place)}${t.court || ''}`).join('、')}`)
+    console.log(`[放号指定] ${name} 同步移除已被预订的指定 ${removed.length} 条（连续两轮确认）：${removed.map(t => `${t.dateDisplay || t.date} ${t.time || ''} ${formatPlaceCourt(t.place, t.court)}`).join('、')}`)
   }
   return removed
 }
@@ -1444,7 +1460,7 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
     const rows = []
     for (let i = 0; i < daySlots.length; i += 2) {
       rows.push(daySlots.slice(i, i + 2).map(d => ({
-        text: `${designatedUcodes.has(d.ucode) ? '🎯✓' : '🎯'} ${placeShort(d.place)}${d.court || ''} ${d.time || ''}${pickedUcodes.has(d.ucode) ? ' ⭐' : ''}`,
+        text: `${designatedUcodes.has(d.ucode) ? '🎯✓' : '🎯'} ${formatPlaceCourt(d.place, d.court)} ${d.time || ''}${pickedUcodes.has(d.ucode) ? ' ⭐' : ''}`,
         callback_data: `rtg_${slotToken(d.ucode)}`
       })))
     }
@@ -1458,7 +1474,7 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
   const poolUcodes = new Set(pool.map(d => d.ucode))
   const missing = designated.filter(t => !poolUcodes.has(t.ucode))
   const missingText = missing.length
-    ? `\n⚠️ 其中 ${missing.length} 个已不在最新池子（开抢前复核会剔除）：\n${missing.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${placeShort(t.place)}${t.court || ''}`).join('\n')}`
+    ? `\n⚠️ 其中 ${missing.length} 个已不在最新池子（开抢前复核会剔除）：\n${missing.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${formatPlaceCourt(t.place, t.court)}`).join('\n')}`
     : ''
   try {
     await b.sendMessage(
@@ -1590,7 +1606,8 @@ async function runWithConcurrency(items, limit, fn) {
 
 // 常规并行抢场（无预热会话时；与今天完全一致）：3 并行、失败重试一轮。
 // 返回与 targets 一一对应的结果数组。
-async function runParallelReleaseGrab(targets, name) {
+// opts.retry=false（PR #54 尾部轮用）：跳过内部 5 秒重试，尾部轮严格每目标一次。
+async function runParallelReleaseGrab(targets, name, { retry = true } = {}) {
   const attempt = async (t) => {
     const attemptStartedAt = Date.now()
     const r = await callBookingService(t, name)
@@ -1606,7 +1623,9 @@ async function runParallelReleaseGrab(targets, name) {
   }
   const results = await runWithConcurrency(targets, 3, attempt)
   const retryable = /timeout|timed out|ECONN|EAI_AGAIN|socket hang up|Busy|50[0-9]/i
-  const failed = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => !r.success && retryable.test(String(r.message || '')))
+  const failed = retry
+    ? targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => !r.success && retryable.test(String(r.message || '')))
+    : []
   if (failed.length > 0) {
     console.log(`[放号抢] ${name} ${failed.length} 个失败可重试，5s 后重试一轮`)
     await new Promise(r => setTimeout(r, 5000))
@@ -1630,6 +1649,24 @@ function isGrabTakenFailure(r) {
   const msg = String(r.message || '')
   if (GRAB_TECHNICAL_RE.test(msg)) return false
   return GRAB_TAKEN_RE.test(msg)
+}
+
+// 会话级失败（PR #54）：预热单会话失效/被踢回登录页这类失败不是单个目标的
+// 问题——尾部重试若逐个目标重跑只会把后面的目标一个个烧掉。这类失败不进
+// 尾部逻辑：目标按技术失败留名单，靠既有会话重建路径（下一波重新预热）恢复。
+const GRAB_SESSION_RE = /会话失效|被跳转到登录页|sessionDead/
+function isGrabSessionFailure(r) {
+  if (!r || r.success) return false
+  return GRAB_SESSION_RE.test(String(r.message || ''))
+}
+
+// 开抢截止（OPEN_AT+30 分）前才允许启动尾部轮；到点即停（booking 侧每批
+// 也有自己的 deadline 兜底，这里是 monitor 侧的不启动/不再启动判断）。
+function releaseGrabBeforeDeadline(name) {
+  const openMin = getReleaseOpenAtMin(getReleaseReminderConfig(name))
+  if (openMin == null) return true
+  const p = jstParts(Date.now())
+  return (p.h * 60 + p.mi) < openMin + 30
 }
 
 async function runReleaseGrab(name) {
@@ -1708,6 +1745,8 @@ async function runReleaseGrab(name) {
     })
     if (targets.length === 0) {
       releaseGrabbedDay.set(name, dayKey)
+      // PR #54：归零路径也补「开始」行，与「结束」成对（此前只有结束行，回溯对不齐）
+      releaseMilestone(name, '开抢 开始 目标0')
       releaseMilestone(name, '开抢 结束 目标0')
       if (b && chatId) {
         try { await b.sendMessage(chatId, `🎯 *放号开抢*\n━━━━━━━━━━━━━━\n指定目标均已被剔除或已预约，本次无可抢目标。`, { parse_mode: 'Markdown' }) } catch (e) { console.log(`[放号抢] ${name} 消息发送失败:`, e.message) }
@@ -1720,6 +1759,9 @@ async function runReleaseGrab(name) {
     grabStartedAt = Date.now()
     releaseMilestone(name, `开抢 开始 目标${targets.length}`)
     let results
+    // PR #54 尾部轮的路径记忆：主轮经批量链拿到逐目标结果 / 批量调用整体失败
+    let mainViaBatch = false
+    let batchWholesaleFailed = false
     if (hasPrepared) {
       // 单会话顺序抢：一次调用，booking-service 内按优先级逐个抢（每批 1 个，一次申请只约一个）
       console.log(`[放号抢] ${name} 使用预热单会话顺序抢 ${targets.length} 个目标`)
@@ -1728,6 +1770,7 @@ async function runReleaseGrab(name) {
         console.log(`[放号抢] ${name} 预热会话不存在，回退到常规并行抢场`)
         results = await runParallelReleaseGrab(targets, name)
       } else if (batchRes && Array.isArray(batchRes.results)) {
+        mainViaBatch = true
         const byUid = new Map()
         for (const r of batchRes.results) {
           const s = r.slot || {}
@@ -1747,6 +1790,7 @@ async function runReleaseGrab(name) {
       } else {
         // 批量调用本身失败（网络/超时等）：不再并行重跑，避免重复下单的不确定性
         // （booking-service 内循环可能仍在跑；结果记为失败，日志为准）
+        batchWholesaleFailed = true
         console.log(`[放号抢] ${name} 批量调用失败：${batchRes?.message || '未知'}（不再并行重跑）`)
         results = targets.map(() => ({ success: false, message: batchRes?.message || '批量调用失败' }))
       }
@@ -1754,6 +1798,72 @@ async function runReleaseGrab(name) {
       results = await runParallelReleaseGrab(targets, name)
     }
     releaseGrabbedDay.set(name, dayKey)
+    // ===== PR #54 尾部重试（用户 2026-12-04 定版）=====
+    // 主队列跑完后，技术失败的目标移到队尾再跑一轮（每目标窗口内主 1 次 +
+    // 尾 1 次，连接层内部重试另计）。业务终态（已被抢走）不重试；会话级失败
+    // 不进尾部（逐个重跑只会烧目标，走既有会话重建）；批量调用整体失败不进
+    // 尾部（沿用「不重跑防重复下单」的既有 stance）；截止（OPEN_AT+30）前才
+    // 启动。尾部结果并回 results 后统一走下方分类与结果总结：尾部成功按订成
+    // 出名单，尾部再失败的留在名单、窗口结束归档「失败」，并列入总结。
+    {
+      const techIdx = []
+      for (let i = 0; i < targets.length; i++) {
+        const r = results[i]
+        if (!r.success && !isGrabTakenFailure(r)) techIdx.push(i)
+      }
+      if (techIdx.length > 0) {
+        const sessionHits = techIdx.filter(i => isGrabSessionFailure(results[i]))
+        if (batchWholesaleFailed) {
+          console.log(`[放号抢] ${name} 尾部轮跳过：批量调用整体失败（${techIdx.length} 个技术失败留名单）`)
+        } else if (sessionHits.length > 0) {
+          console.log(`[放号抢] ${name} 尾部轮跳过：含会话级失败（${sessionHits.map(i => milestoneSlotLabel(targets[i])).join('、')}），不逐个烧目标，留名单待会话重建`)
+        } else if (!releaseGrabBeforeDeadline(name)) {
+          console.log(`[放号抢] ${name} 尾部轮跳过：已到开抢截止（${techIdx.length} 个技术失败留名单）`)
+        } else {
+          releaseMilestone(name, `开抢 尾部 开始 ${techIdx.length}个`)
+          const tailTargets = techIdx.map(i => targets[i])
+          let tailResults = null
+          if (mainViaBatch) {
+            const tailBatch = await callBookingServiceBatch(tailTargets, name).catch(e => ({ success: false, message: e.message }))
+            if (tailBatch && tailBatch.noParkedSession) {
+              console.log(`[放号抢] ${name} 尾部轮：预热会话不存在，回退并行单次`)
+              tailResults = await runParallelReleaseGrab(tailTargets, name, { retry: false })
+            } else if (tailBatch && Array.isArray(tailBatch.results)) {
+              const byUid = new Map()
+              for (const r of tailBatch.results) {
+                const s = r.slot || {}
+                if (s.uid) byUid.set(s.uid, r)
+                if (s.ucode) byUid.set(s.ucode, r)
+              }
+              tailResults = tailTargets.map(t => byUid.get(t.uid) || byUid.get(t.ucode) || { success: false, message: '批量结果中未找到该目标' })
+              for (let k = 0; k < tailTargets.length; k++) {
+                if (tailResults[k].success) {
+                  autoBookedUIDs.add(tailTargets[k].uid)
+                  const dk = parseSlotDayKey(tailTargets[k])
+                  if (dk) autoBookedDayKeys.add(dk)
+                  cleanupAfterBooked(tailTargets[k])
+                }
+              }
+              saveAutoBooked()
+            } else {
+              // 尾部批量整体失败：不覆盖主轮结果，目标按主轮失败处理（留名单）
+              console.log(`[放号抢] ${name} 尾部轮批量调用失败：${tailBatch?.message || '未知'}（保留主轮结果）`)
+            }
+          } else {
+            tailResults = await runParallelReleaseGrab(tailTargets, name, { retry: false })
+          }
+          if (tailResults) {
+            let tailOk = 0
+            techIdx.forEach((ti, k) => {
+              results[ti] = tailResults[k]
+              if (tailResults[k].success) tailOk++
+            })
+            console.log(`[放号抢] ${name} 尾部轮结果：成功 ${tailOk}，仍失败 ${tailTargets.length - tailOk}（留名单）`)
+            releaseMilestone(name, `开抢 尾部 结束 成功${tailOk} 失败${tailTargets.length - tailOk}`)
+          }
+        }
+      }
+    }
     const ok = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => r.success)
     const ng = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => !r.success)
     // PR #50：终局即时出名单——成功→已订成、业务终态失败（被别人抢走）→
@@ -1803,6 +1913,8 @@ async function runReleaseGrab(name) {
     releaseMilestone(name, `开抢 异常 ${e.message}`)
   } finally {
     st.releaseGrabbing = false
+    // /run 排队登记（PR #54）：开抢结束可能已排空，顺手尝试启动待执行扫描
+    void maybeStartDeferredRun()
   }
 }
 
@@ -1933,9 +2045,14 @@ function placeSummaryLine(place, slots, platformConfig) {
 
 // 放号窗口内的推送只保留周末/祝日（数据量小）；diff 基线（lastSet）仍用全量，
 // 否则窗口内大量平日 slot 会被当成"减少"，窗口结束后又当成"新增"重复推送。
+// 返回实际推送条数（PR #54，C3）：weekendOnly 过滤后真正发出的 slot 数——
+// 调用方（手动扫描的状态消息收尾）以此判「有结果」，不再按过滤前数量误判
+// （放号窗口内只有平日时段时实际零推送，旧口径会误报 results 删掉状态消息）。
+// 其余调用方忽略返回值，行为不变。
 async function sendTelegram(data, version, title = '🆕 可预约（点击直接预约）', options = {}) {
   const { weekendOnly = false } = options
   const grouped = groupSlotsByPlatform(data)
+  let sentCount = 0
 
   for (const [platform, slots] of grouped) {
     const maxPush = config.getEffective('MAX_PUSH', platform) || 100
@@ -1961,6 +2078,7 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
     // 单场地且空位少 → 直接全部 book 按钮（周末在前，保持一键预约）
     if (places.length === 1 && list.length <= MAX_INLINE_BUTTONS) {
       await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(list), title)
+      sentCount += list.length
       continue
     }
 
@@ -2007,7 +2125,9 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
 
     // 本轮推送空位多于阈值 → 附一键开关「这批推送」按钮
     await maybeSendPushToggle(botInstance, chatId, list)
+    sentCount += list.length
   }
+  return sentCount
 }
 
 async function sendRemovedTelegram(data, options = {}) {
@@ -2138,6 +2258,105 @@ const manualRunStatus = createManualRunStatusRegistry({
 })
 
 
+// ========================
+// /run 排队守卫（PR #54）
+// ========================
+// 用户点 /run 时先查忙碌：扫描中 / 开抢中 / 放号扫描中 / 自动预约中（monitor
+// 侧状态）+ 插入队列非空 / 预约或取消执行中（booking 侧 /status）。任一忙 →
+// 不执行，只登记一个待执行扫描（deferredRunStore，重复 /run 不叠加）；全部
+// 排空后 maybeStartDeferredRun 自动开扫——那一刻才把 bot 的消息切回
+// 「正在抓取」文案并建 #53 状态组，排队期间状态消息停在「已排队」文案。
+function fetchBookingStatus(timeoutMs = 5000) {
+  return new Promise(resolve => {
+    const req = http.get(`${BOOKING_HOST}/status`, { timeout: timeoutMs }, res => {
+      let data = ''
+      res.on('data', chunk => { data += chunk })
+      res.on('end', () => {
+        try { resolve(JSON.parse(data)) } catch { resolve(null) }
+      })
+    })
+    req.on('timeout', () => { req.destroy(); resolve(null) })
+    req.on('error', () => resolve(null))
+  })
+}
+
+// 返回忙碌原因数组（空 = 空闲）。booking 查不到不阻塞（扫描是只读操作，
+// 查证失败不该把用户的 /run 永久挡住），只按 monitor 侧状态判断。
+async function checkRunBusy(names) {
+  const reasons = []
+  for (const name of names || []) {
+    const st = runtime[name]
+    if (!st) continue
+    if (st.scanning) reasons.push('扫描进行中')
+    if (st.releaseScanning) reasons.push('放号扫描进行中')
+    if (st.releaseGrabbing) reasons.push('开抢进行中')
+    if (st.autoBooking) reasons.push('自动预约进行中')
+  }
+  const bs = await fetchBookingStatus()
+  if (bs) {
+    if (bs.insertQueueSize > 0) reasons.push(`开抢插入队列 ${bs.insertQueueSize} 条`)
+    if (bs.batchRunning || bs.activeCount > 0) reasons.push('预约执行中')
+    if (bs.cancelRunning) reasons.push('取消执行中')
+  }
+  return [...new Set(reasons)]
+}
+
+// /run 守卫的排队分支：忙碌时登记待执行扫描并回 queued（重复 /run 回
+// duplicate、不叠加），返回 true 表示已回执、handler 不再继续执行；
+// 空闲返回 false，handler 按旧行为立即执行并建 #53 状态组。
+// 不带 statusMessage 的内部触发（面板 quickRun、预约后重扫）不走这里。
+async function tryQueueRun(sm, names, res) {
+  if (deferredRunStore.peek()) {
+    json(res, { success: true, queued: true, duplicate: true, message: '已排队' })
+    return true
+  }
+  const reasons = await checkRunBusy(names)
+  if (reasons.length === 0) return false
+  deferredRunStore.register({ chatId: sm.chatId, messageId: sm.messageId, botPlatform: names[0], platforms: names })
+  console.log(`[手动] /run 忙碌排队（${reasons.join('、')}），任务完成后自动扫描`)
+  json(res, { success: true, queued: true, reasons, message: '已排队，完成后自动扫描' })
+  return true
+}
+
+let deferredStarting = false
+async function maybeStartDeferredRun() {
+  const entry = deferredRunStore.peek()
+  if (!entry || deferredStarting) return
+  if (deferredRunStore.isExpired()) {
+    deferredRunStore.take()
+    console.log('[手动] 排队的手动扫描等待超时（30 分钟），已取消登记')
+    const b = getBotForPlatform(entry.botPlatform)
+    if (b) {
+      try {
+        await b.editMessageText('⏳ *排队超时*\n━━━━━━━━━━━━━━\n任务长时间未结束，本次排队扫描已取消，请稍后再试 /run', {
+          chat_id: entry.chatId, message_id: entry.messageId, parse_mode: 'Markdown'
+        })
+      } catch { /* 编辑失败静默：登记已清，用户重发 /run 即可 */ }
+    }
+    return
+  }
+  const reasons = await checkRunBusy(entry.platforms)
+  if (reasons.length > 0) return
+  deferredRunStore.take()
+  deferredStarting = true
+  try {
+    console.log(`[手动] 排队的手动扫描开始执行（${entry.platforms.join(', ')}）`)
+    const b = getBotForPlatform(entry.botPlatform)
+    if (b) {
+      // 真正开扫这一刻才切回「正在抓取」状态文案（排队期间不发，PR #54）
+      await b.editMessageText('🚀 *手动执行监控*\n━━━━━━━━━━━━━━\n⏳ 正在抓取最新数据...', {
+        chat_id: entry.chatId, message_id: entry.messageId, parse_mode: 'Markdown'
+      }).catch(() => {})
+    }
+    const group = manualRunStatus.create(entry.chatId, entry.messageId, entry.botPlatform, entry.platforms)
+    for (const p of entry.platforms) await requestManualScan(p, { statusGroup: group })
+  } catch (e) {
+    console.log('[手动] 排队的手动扫描启动失败:', e.message)
+  } finally {
+    deferredStarting = false
+  }
+}
+
 // 语义：用户主动触发 → 当前配置范围全量扫描并推送（不受 AUTO_BOOK 过滤限制），
 // 不更新全局 diff 状态（lastSet/currentData），避免手动 /run 干扰定时扫描的去重与减少通知。
 //
@@ -2166,8 +2385,13 @@ async function runManualScan(platformName, options = {}) {
       const b = getBotForPlatform(platformName)
       const chatId = getPlatformChatId(platformName)
 
-      if (filtered.length > 0) {
-        await sendTelegram(filtered, Date.now(), title, { weekendOnly })
+      // PR #54（C3）：按实际推送条数判 outcome——放号窗口内 weekendOnly 会把
+      // 平日时段全滤掉，filtered 非空但实际零推送时应按 empty 收尾（状态消息
+      // 改暂无提示），不能按 results 把状态消息删掉让用户干等。
+      const sentCount = filtered.length > 0
+        ? await sendTelegram(filtered, Date.now(), title, { weekendOnly })
+        : 0
+      if (sentCount > 0) {
         outcome = 'results'
       } else if (statusGroup) {
         // 带状态消息组：不在这里另发「暂无可预约」，等全组完成时统一收尾
@@ -2393,7 +2617,47 @@ async function scanPlatform(name, options = {}) {
     }
 
     const enriched = enrichSlots(slots, name, platformConfig)
-    const filtered = core.filterSlotsByConfig(enriched, platformConfig)
+    let filtered = core.filterSlotsByConfig(enriched, platformConfig)
+
+    // 扫描批次缺口（PR #54，复盘 C1）：适配器补跑后仍失败的批次区域 = 本轮
+    // 「未知」(hole)，不是「空」——把上轮已知 slot 沿用到本轮 filtered，
+    // 于是 diff/基线/候选池都不会把 hole 区域的旧场次当消失；#52 判定另经
+    // holePairs 显式标记 uncovered（见 syncRemoveTakenDesignated 调用处）。
+    // 同批连续失败达 3 轮的区域由适配器报 chronicNew（每条 streak 只报一次），
+    // 这里发一条 Telegram 提醒（怀疑官网结构变化、需人工看），不逐轮发。
+    const batchReport = adapter.lastBatchReport || null
+    let holePairs = null
+    if (batchReport && Array.isArray(batchReport.holes) && batchReport.holes.length > 0) {
+      holePairs = new Set()
+      for (const h of batchReport.holes) {
+        for (const pr of h.pairs || []) holePairs.add(`${pr.place}|${pr.date}`)
+      }
+      const have = new Set(filtered.map(d => d.ucode))
+      const carried = []
+      for (const s of currentSlotMap.values()) {
+        if (s.platform !== name) continue
+        if (!holePairs.has(`${s.place}|${s.date}`)) continue
+        if (have.has(s.ucode)) continue
+        carried.push(s)
+      }
+      if (carried.length > 0) {
+        filtered = filtered.concat(carried)
+        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 扫描批次缺口 ${holePairs.size} 个场馆日（未知），沿用上轮数据 ${carried.length} 条`)
+      }
+    }
+    if (batchReport && Array.isArray(batchReport.chronicNew) && batchReport.chronicNew.length > 0) {
+      const desc = batchReport.chronicNew
+        .map(h => [...new Set((h.pairs || []).map(pr => `${pr.place} ${pr.date}`))].join('、'))
+        .join('；')
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 扫描批次连续 3 轮失败：${desc}`)
+      const b = getBotForPlatform(name)
+      const chatId = getPlatformChatId(name)
+      if (b && chatId) {
+        try {
+          await b.sendMessage(chatId, `⚠️ *扫描批次连续失败*\n━━━━━━━━━━━━━━\n${desc} 的空位查询已连续多轮失败（补跑未恢复），官网结构可能有变，请人工检查。\n受影响时段按「未知」处理：不会误判消失、不会误删指定。`, { parse_mode: 'Markdown' })
+        } catch (e) { console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 批次连续失败提醒发送失败:`, e.message) }
+      }
+    }
 
     // 残缺扫描防护：结果比基线暴跌过半（基线 ≥20）时多半是站点故障/残缺结果
     // （2026-11-25 江户川 504 一轮打成 0 个，基线被清空后下一轮 +228 全量误推）。
@@ -2443,7 +2707,8 @@ async function scanPlatform(name, options = {}) {
       try { refreshReleasePoolFromScan(name, filtered, enriched, weekendScan) }
       catch (e) { console.log(`[放号指定] ${name} 候选池随扫描刷新失败:`, e.message) }
       // 指定名单同步清理（PR #52）：与池子刷新同一信任门槛；失败只记日志
-      try { syncRemoveTakenDesignated(name, filtered, weekendScan) }
+      // hole 区域（PR #54）经 holePairs 显式传下去：命中条目 uncovered，计数冻结
+      try { syncRemoveTakenDesignated(name, filtered, weekendScan, holePairs) }
       catch (e) { console.log(`[放号指定] ${name} 指定名单同步清理失败:`, e.message) }
     }
 
@@ -2515,6 +2780,8 @@ async function scanPlatform(name, options = {}) {
     st.scanning = false
     // 期间有手动请求 → 结束后立即执行手动全量扫描（不丢弃）
     await drainPendingManual(name)
+    // /run 排队登记（PR #54）：本轮结束可能已排空，顺手尝试启动待执行扫描
+    void maybeStartDeferredRun()
   }
 }
 
@@ -2582,7 +2849,10 @@ const server = http.createServer(async (req, res) => {
       const platforms = Array.isArray(body?.platforms) ? body.platforms : null
       const names = platforms && platforms.length > 0 ? platforms : activePlatformNames()
       const sm = body?.statusMessage
-      const statusGroup = (sm && Number.isFinite(sm.chatId) && Number.isFinite(sm.messageId) && names.length > 0)
+      const hasStatusMessage = !!(sm && Number.isFinite(sm.chatId) && Number.isFinite(sm.messageId) && names.length > 0)
+      // /run 排队守卫（PR #54）：带 statusMessage 时忙碌排队，见 tryQueueRun
+      if (hasStatusMessage && await tryQueueRun(sm, names, res)) return
+      const statusGroup = hasStatusMessage
         ? manualRunStatus.create(sm.chatId, sm.messageId, names[0], names)
         : null
       ;(async () => {
@@ -3039,6 +3309,11 @@ async function start() {
   // 放号日定向扫描 + 自动抢：每 30s 轮询一次（只有配置了 RELEASE_REMINDER 的平台会命中）
   checkReleaseFlow()
   setInterval(checkReleaseFlow, 30 * 1000)
+
+  // /run 排队守卫（PR #54）：每 15s 尝试启动待执行扫描——booking 侧占用
+  // （预约/取消/插入队列）的排空没有 monitor 侧事件可挂，靠轮询兜底；
+  // monitor 侧任务结束点（扫描/开抢 finally）也会顺手调一次。
+  setInterval(() => { maybeStartDeferredRun().catch(e => console.error('[手动] 排队扫描启动检查失败:', e.message)) }, 15 * 1000)
 
   // 周末/祝日持续推送：每 60s 检查一次到期的登记并重推
   setInterval(() => { checkPersistentPush().catch(e => console.error('[持续推送] 检查失败:', e.message)) }, 60 * 1000)
