@@ -77,8 +77,8 @@ async function doBook(bot, chatId, ucode, progressMsgId) {
         `🎉 *预约成功！*\n━━━━━━━━━━━━━━\n${formatSlotText(shown, pc, { showBike: true, showFee: true, style: 'detail' })}`,
         { parse_mode: 'Markdown' }
       )
-      // Trigger re-scan（只刷预约所在平台）
-      await monitorApi('POST', '/api/run', { platforms: [raw.platform] })
+      // 订后静默重扫（PR #55）：只刷预约所在平台的数据、不再全量推送
+      await monitorApi('POST', '/api/run', { platforms: [raw.platform], silent: true })
     } else {
       await sendResult(
         `❌ *预约失败*\n━━━━━━━━━━━━━━\n${formatSlotText(raw, pc, { style: 'detail' })}\n\n🧨 ${escapeMarkdown(bookRes.data?.message || '未知错误')}`,

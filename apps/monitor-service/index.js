@@ -9,7 +9,7 @@
  *
  * HTTP API:
  *   GET  /api/status
- *   POST /api/run           body: { platforms?: string[], statusMessage?: { chatId, messageId } }（省略 platforms 则全平台扫描）
+ *   POST /api/run           body: { platforms?: string[], statusMessage?: { chatId, messageId }, silent?: boolean }（省略 platforms 则全平台扫描；silent=true 为订后静默重扫，零推送）
  *   POST /api/pause
  *   POST /api/resume
  *   GET  /api/places
@@ -63,6 +63,7 @@ const { createTransitionTracker, formatDurationShort } = require('@tennis-bot/ut
 const { fetchBearDayBlocks } = require('./tennisbear')
 const { createManualRunStatusRegistry } = require('./manual-run-status')
 const { createDeferredRunStore } = require('./run-guard')
+const { createSilentRescanTracker } = require('./silent-rescan')
 const { notifyBookingConfigReload } = require('./booking-notify')
 const {
   ReleaseTargetStore, buildCandidatePool, sortDesignatedTargets, resolveDesignatedGrabList,
@@ -88,6 +89,9 @@ const designatedAbsenceTracker = new DesignatedAbsenceTracker()
 
 // /run 忙碌排队登记（PR #54）：全局只保留一个待执行手动扫描，排空后自动开扫
 const deferredRunStore = createDeferredRunStore()
+
+// 订后静默重扫登记（PR #55）：每平台至多排一个，短时多次预约合并
+const silentRescanTracker = createSilentRescanTracker()
 
 // ========================
 // Telegram Bot（仅发送，不 polling）
@@ -981,7 +985,8 @@ async function checkDelayedAutoBook() {
               formatSlotText(booked, getPlatformConfig(slot.place), { showBike: true, showFee: true, style: 'detail' }),
               { parse_mode: 'Markdown' }).catch(() => {})
           }
-          setTimeout(() => scanPlatform(platform, { forcePush: true }), 1000)
+          // 预约成功后静默重扫本平台（PR #55：只刷数据、不再全量推送）
+          setTimeout(() => { void requestSilentRescan(platform) }, 1000)
           break // 本轮先停；同日其余登记下一轮由行程守卫判定（续场放行、不相连拦截）
         }
         // 覆盖校验失败带回的余段：登记并带预约按钮推给用户点选（只推不自动订）
@@ -1907,7 +1912,8 @@ async function runReleaseGrab(name) {
     }
     console.log(`[放号抢] ${name} 结果：成功 ${ok.length}，被抢走 ${taken.length}，失败(留名单) ${failedKept.length}`)
     releaseMilestone(name, `开抢 结束 成功${ok.length} 被抢${taken.length} 失败${failedKept.length} ${formatDurationShort(Date.now() - grabStartedAt)}`)
-    setTimeout(() => scanPlatform(name, { forcePush: true }), 1000)
+    // 开抢后静默重扫本平台（PR #55：只刷数据、不再全量推送）
+    setTimeout(() => { void requestSilentRescan(name) }, 1000)
   } catch (e) {
     console.log(`[放号抢] ${name} 开抢异常:`, e.message)
     releaseMilestone(name, `开抢 异常 ${e.message}`)
@@ -2418,6 +2424,7 @@ async function runManualScan(platformName, options = {}) {
     // 在它真正执行完时另行回报，不会提前收尾本组
     if (statusGroup) await manualRunStatus.complete(statusGroup, platformName, outcome)
     await drainPendingManual(platformName)
+    await drainSilentRescan(platformName)
   }
 }
 
@@ -2454,6 +2461,47 @@ async function drainPendingManual(platformName) {
   st.pendingManualOptions = null
   console.log(`[手动] ${platformName} 执行排队的手动全量扫描`)
   await runManualScan(platformName, options)
+}
+
+// ========================
+// 订后静默重扫（PR #55）
+// ========================
+// 预约成功后刷一次全量数据，但零推送：走 scanPlatform 的 silent 模式——
+// 基线/currentSlotMap/候选池/指定名单同步与常规扫描完全一致地更新，
+// 刚订掉场次的消失被基线直接吸收（下一轮常规扫描不再产生多余 diff）。
+// 与用户 /run 的手动扫描是两条路：手动扫描不更新基线、全量推送，不变。
+// 短时合并：平台忙时只排一个（见 silent-rescan.js），执行中再触发最多
+// 补跑一次，被合并的触发打一行短日志。
+async function requestSilentRescan(platformName) {
+  const st = runtime[platformName]
+  if (!st) return
+  const platformConfig = config.getPlatform(platformName)
+  if (platformConfig.enabled === false) return
+  const adapter = loadPlatform(platformName)
+  if (!adapter) return
+  if (!platformConfig.TARGET_PLACE?.length) return
+
+  const busy = !!(st.scanning || st.autoBooking || st.releaseScanning)
+  const decision = silentRescanTracker.request(platformName, busy)
+  if (decision === 'merged') {
+    console.log(`[静默重扫] ${platformName} 合并（已有排队/执行中的重扫）`)
+    return
+  }
+  if (decision === 'queued') {
+    console.log(`[静默重扫] ${platformName} 已排队（任务进行中，结束后执行）`)
+    return
+  }
+  await scanPlatform(platformName, { silent: true })
+}
+
+// 任务结束后，若期间有静默重扫排队且平台已空闲 → 补跑一次
+async function drainSilentRescan(platformName) {
+  const st = runtime[platformName]
+  if (!st || !silentRescanTracker.isQueued(platformName)) return
+  if (st.scanning || st.autoBooking || st.releaseScanning) return
+  if (!silentRescanTracker.takeQueued(platformName)) return
+  console.log(`[静默重扫] ${platformName} 执行排队的静默重扫`)
+  await scanPlatform(platformName, { silent: true })
 }
 
 // ========================
@@ -2545,8 +2593,8 @@ async function autoBookPlatform(name, added, platformConfig, trace) {
       }
     }
 
-    // 预约成功后只强制重扫本平台
-    setTimeout(() => scanPlatform(name, { forcePush: true }), 1000)
+    // 预约成功后只静默重扫本平台（PR #55：只刷数据、不再全量推送）
+    setTimeout(() => { void requestSilentRescan(name) }, 1000)
   } catch (e) {
     for (const d of targets) {
       autoBookedUIDs.add(d.uid)
@@ -2585,7 +2633,7 @@ function noteWeekendScanMode(name, weekendScan) {
  * - 异常只记日志，不影响本平台下个周期与其它平台
  */
 async function scanPlatform(name, options = {}) {
-  const { forcePush = false } = options
+  const { forcePush = false, silent = false } = options
   const trace = createTrace()
   const st = runtime[name]
   if (!st) return
@@ -2712,11 +2760,11 @@ async function scanPlatform(name, options = {}) {
       catch (e) { console.log(`[放号指定] ${name} 指定名单同步清理失败:`, e.message) }
     }
 
-    // 本平台首次运行：PUSH_ON_INIT 独立处理
+    // 本平台首次运行：PUSH_ON_INIT 独立处理（静默模式只落基线、不推送）
     if (st.firstRun) {
       st.firstRun = false
       console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 首次运行 ${filtered.length} 空位 · ${formatDuration(Date.now() - scanStart)}`)
-      if (config.getEffective('PUSH_ON_INIT', name) !== false) {
+      if (!silent && config.getEffective('PUSH_ON_INIT', name) !== false) {
         if (filtered.length > 0) {
           await sendTelegram(filtered, currentVersion, undefined, { weekendOnly })
         } else {
@@ -2738,7 +2786,7 @@ async function scanPlatform(name, options = {}) {
     core.recordStats('removed', removed)
 
     if (added.length === 0 && removed.length === 0) {
-      if (forcePush) {
+      if (forcePush && !silent) {
         console.log(`[MONITOR][${name.toUpperCase()}][${trace}] FORCE_PUSH 强制推送 ${filtered.length}`)
         if (filtered.length > 0) {
           await sendTelegram(filtered, currentVersion, undefined, { weekendOnly })
@@ -2746,17 +2794,21 @@ async function scanPlatform(name, options = {}) {
           await sendNoSlotsMessageFor(name)
         }
       } else {
-        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] ${filtered.length} 空位 无变化 · ${formatDuration(Date.now() - scanStart)}`)
+        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] ${filtered.length} 空位 无变化${silent ? '（静默重扫）' : ''} · ${formatDuration(Date.now() - scanStart)}`)
       }
       return
     }
 
-    console.log(`[MONITOR][${name.toUpperCase()}][${trace}] ${filtered.length} 空位 DIFF +${added.length} -${removed.length} · ${formatDuration(Date.now() - scanStart)}`)
+    console.log(`[MONITOR][${name.toUpperCase()}][${trace}] ${filtered.length} 空位 DIFF +${added.length} -${removed.length}${silent ? '（静默重扫）' : ''} · ${formatDuration(Date.now() - scanStart)}`)
 
     st.lastSet = nextUids
     saveLastSets()
 
-    if (added.length > 0) {
+    // 静默重扫（PR #55）：走到这里基线/当前空位/候选池/指定名单同步都已按
+    // 常规扫描更新完毕，以下推送面全部跳过——新增不推、不登记持续推送、
+    // 不触发 auto-book、消失不发减少通知（基线已吸收 diff，场次仍可经
+    // /run 全量推送与候选池被看到）。
+    if (added.length > 0 && !silent) {
       // 先登记持续推送覆盖的新增空位（周末/祝日 + 平日 19 点），首推消息里的铃铛即显示为开启
       for (const d of added) {
         if (isPersistentPushEligible(d)) armPersistentPush(d, name)
@@ -2768,9 +2820,9 @@ async function scanPlatform(name, options = {}) {
       await autoBookPlatform(name, added, platformConfig, trace)
     }
 
-    // 空位消失即注销持续推送（被约走的仍由下面的 removed 通知报一次）
+    // 空位消失即注销持续推送（静默模式只注销登记、不发减少通知）
     for (const r of removed) removePersistentPushByUid(r.uid)
-    if (removed.length > 0 && config.getEffective('NOTIFY_REMOVED', name) !== false) {
+    if (removed.length > 0 && !silent && config.getEffective('NOTIFY_REMOVED', name) !== false) {
       // console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送减少通知 ${removed.length}`)
       await sendRemovedTelegram(removed, { weekendOnly })
     }
@@ -2780,6 +2832,8 @@ async function scanPlatform(name, options = {}) {
     st.scanning = false
     // 期间有手动请求 → 结束后立即执行手动全量扫描（不丢弃）
     await drainPendingManual(name)
+    // 期间有订后静默重扫排队 → 接着执行（PR #55）
+    await drainSilentRescan(name)
     // /run 排队登记（PR #54）：本轮结束可能已排空，顺手尝试启动待执行扫描
     void maybeStartDeferredRun()
   }
@@ -2840,7 +2894,7 @@ const server = http.createServer(async (req, res) => {
       })
     }
 
-    // POST /api/run   body: { platforms?: string[], statusMessage?: { chatId, messageId } }
+    // POST /api/run   body: { platforms?: string[], statusMessage?: { chatId, messageId }, silent?: boolean }
     // 手动扫描走 requestManualScan：正在扫描/auto-book 时排队，结束后立即执行，不丢弃请求
     // statusMessage（PR #53）：telegram-bot /run 的状态消息，本次 run 全平台完成时
     // 由 monitor 收尾（删/改文案）；不带该字段时行为与旧版完全一致（向后兼容）
@@ -2850,6 +2904,14 @@ const server = http.createServer(async (req, res) => {
       const names = platforms && platforms.length > 0 ? platforms : activePlatformNames()
       const sm = body?.statusMessage
       const hasStatusMessage = !!(sm && Number.isFinite(sm.chatId) && Number.isFinite(sm.messageId) && names.length > 0)
+      // 订后静默重扫（PR #55）：silent=true 且不带 statusMessage → 走静默路
+      // （只更新数据、零推送、短时合并），不进手动扫描与 /run 排队守卫
+      if (body?.silent === true && !hasStatusMessage) {
+        ;(async () => {
+          for (const p of names) await requestSilentRescan(p)
+        })().catch(e => console.error('[/api/run] 静默重扫 error:', e))
+        return json(res, { success: true, message: '静默重扫已触发' })
+      }
       // /run 排队守卫（PR #54）：带 statusMessage 时忙碌排队，见 tryQueueRun
       if (hasStatusMessage && await tryQueueRun(sm, names, res)) return
       const statusGroup = hasStatusMessage
@@ -3314,6 +3376,14 @@ async function start() {
   // （预约/取消/插入队列）的排空没有 monitor 侧事件可挂，靠轮询兜底；
   // monitor 侧任务结束点（扫描/开抢 finally）也会顺手调一次。
   setInterval(() => { maybeStartDeferredRun().catch(e => console.error('[手动] 排队扫描启动检查失败:', e.message)) }, 15 * 1000)
+
+  // 订后静默重扫兜底排空（PR #55）：排队中的静默重扫主要靠扫描收尾点排空，
+  // 这里每 15s 顺手看一眼，防它卡在没有扫描收尾事件的任务后面
+  setInterval(() => {
+    for (const n of activePlatformNames()) {
+      drainSilentRescan(n).catch(e => console.error('[静默重扫] 排空失败:', e.message))
+    }
+  }, 15 * 1000)
 
   // 周末/祝日持续推送：每 60s 检查一次到期的登记并重推
   setInterval(() => { checkPersistentPush().catch(e => console.error('[持续推送] 检查失败:', e.message)) }, 60 * 1000)
