@@ -401,6 +401,9 @@ async function pushBookedReminder() {
       }
     }
   }
+  // PR #58：发送侧补日志打点——汇总发了完全不落日志时，计数口径类改动
+  // （如 PR #56）永远无法从日志证实。
+  console.log(`[已预约提醒] 已发送汇总 ${future.length} 条`)
 }
 
 async function pushUpcomingReminder() {
@@ -445,6 +448,8 @@ async function pushUpcomingReminder() {
       registerReminderMessage(d.ucode, sent.chat.id, sent.message_id, reminderBot)
     }
   }
+  // PR #58：同汇总——发送侧补一行日志，含本次条数
+  console.log(`[即将开始] 已发送提醒 ${imminent.length} 条`)
 }
 
 async function pushBookedReminderBySchedule() {

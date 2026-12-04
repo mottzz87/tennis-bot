@@ -656,6 +656,8 @@ async function checkPersistentPush() {
         '🔔 空位还在 · 点击直接预约（持续推送中，点 🔔 可取消）'
       )
       await maybeSendPushToggle(botInstance, chatId, slots)
+      // PR #58：发送侧补日志打点——重推发了完全不落日志时无从回溯/证实
+      console.log(`[持续推送] ${platform} 重推 ${slots.length} 条`)
       for (const d of slots) {
         const entry = persistentPush.get(d.ucode)
         if (entry) { entry.pushCount += 1; entry.nextPushAt = Date.now() + getPersistentIntervalMs(platform) }
@@ -2474,6 +2476,14 @@ async function drainPendingManual(platformName) {
 // 与用户 /run 的手动扫描是两条路：手动扫描不更新基线、全量推送，不变。
 // 短时合并：平台忙时只排一个（见 silent-rescan.js），执行中再触发最多
 // 补跑一次，被合并的触发打一行短日志。
+// monitor 侧忙碌口径（PR #58）：与 /run 守卫 checkRunBusy 的 monitor 侧
+// 四项一致（含 releaseGrabbing——此前静默侧漏了它，开抢尾声可能与静默
+// 扫描并发一轮）。checkRunBusy 还要逐项拼原因并叠加 booking 侧状态，
+// 故不共用此函数，仅口径对齐。
+function isMonitorSideBusy(st) {
+  return !!(st && (st.scanning || st.releaseScanning || st.releaseGrabbing || st.autoBooking))
+}
+
 async function requestSilentRescan(platformName) {
   const st = runtime[platformName]
   if (!st) return
@@ -2483,7 +2493,7 @@ async function requestSilentRescan(platformName) {
   if (!adapter) return
   if (!platformConfig.TARGET_PLACE?.length) return
 
-  const busy = !!(st.scanning || st.autoBooking || st.releaseScanning)
+  const busy = isMonitorSideBusy(st)
   const decision = silentRescanTracker.request(platformName, busy)
   if (decision === 'merged') {
     console.log(`[静默重扫] ${platformName} 合并（已有排队/执行中的重扫）`)
@@ -2500,7 +2510,7 @@ async function requestSilentRescan(platformName) {
 async function drainSilentRescan(platformName) {
   const st = runtime[platformName]
   if (!st || !silentRescanTracker.isQueued(platformName)) return
-  if (st.scanning || st.autoBooking || st.releaseScanning) return
+  if (isMonitorSideBusy(st)) return
   if (!silentRescanTracker.takeQueued(platformName)) return
   console.log(`[静默重扫] ${platformName} 执行排队的静默重扫`)
   await scanPlatform(platformName, { silent: true })
