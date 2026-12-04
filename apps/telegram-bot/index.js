@@ -333,10 +333,12 @@ function getFutureBookedSlots(slots) {
   })
 }
 
-function eligibleForBookedSummary(s, intervalMs) {
-  if (s.reminderEnabled === false) return false
-  if (s.bookedAt == null) return true
-  return Date.now() >= s.bookedAt + intervalMs
+function eligibleForBookedSummary(s) {
+  // PR #56：汇总计数即时——预约一落盘即计入，不再等订满提醒间隔（旧口径
+  // 要求 bookedAt + BOOKED_REMINDER_INTERVAL_HOURS，标题条数长期小于真实
+  // 值，2026-12-04 实证实际 6 条只显示 4 条）。防刷屏只靠发送侧间隔门控
+  // （pushBookedReminderBySchedule），计数口径与之解耦。
+  return s.reminderEnabled !== false
 }
 
 function registerReminderMessage(ucode, chatId, messageId, bot) {
@@ -369,12 +371,7 @@ async function deleteReminderMessagesByUcode(ucode) {
 async function pushBookedReminder() {
   const res = await bookingApi('GET', '/api/booked/schedule')
   if (!res.data?.slots) return
-  // 每个平台独立读取提醒间隔（global + 平台配置合并），同一平台只请求一次
-  const intervals = new Map()
-  for (const p of [...new Set(res.data.slots.map(s => s.platform))]) {
-    intervals.set(p, await getBookedReminderIntervalMs(p))
-  }
-  const future = res.data.slots.filter(s => eligibleForBookedSummary(s, intervals.get(s.platform)))
+  const future = res.data.slots.filter(s => eligibleForBookedSummary(s))
   if (future.length === 0) return
 
   // 全部平台合并为一条消息推送，不再按平台分开

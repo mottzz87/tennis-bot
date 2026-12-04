@@ -613,10 +613,10 @@ function getFutureBookedSlots(bookedSlots) {
   })
 }
 
-function eligibleForBookedSummary(s, intervalMs) {
-  if (s.reminderEnabled === false) return false
-  if (s.bookedAt == null) return true
-  return Date.now() >= s.bookedAt + intervalMs
+function eligibleForBookedSummary(s) {
+  // PR #56：与 telegram-bot 同口径——汇总计数即时，预约一落盘即计入，
+  // 不再等订满提醒间隔；发送间隔门控与计数解耦（见 telegram-bot）。
+  return s.reminderEnabled !== false
 }
 
 // ========================

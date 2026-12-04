@@ -64,6 +64,7 @@ const { fetchBearDayBlocks } = require('./tennisbear')
 const { createManualRunStatusRegistry } = require('./manual-run-status')
 const { createDeferredRunStore } = require('./run-guard')
 const { createSilentRescanTracker } = require('./silent-rescan')
+const { createLinkedSyncGate, isLinkedSyncBlocked, requestLinkedSync } = require('./linked-sync')
 const { notifyBookingConfigReload } = require('./booking-notify')
 const {
   ReleaseTargetStore, buildCandidatePool, sortDesignatedTargets, resolveDesignatedGrabList,
@@ -92,6 +93,7 @@ const deferredRunStore = createDeferredRunStore()
 
 // 订后静默重扫登记（PR #55）：每平台至多排一个，短时多次预约合并
 const silentRescanTracker = createSilentRescanTracker()
+const linkedSyncGate = createLinkedSyncGate()
 
 // ========================
 // Telegram Bot（仅发送，不 polling）
@@ -2505,6 +2507,29 @@ async function drainSilentRescan(platformName) {
 }
 
 // ========================
+// 扫描联动同步（PR #56，C 变体）
+// ========================
+// 江户川扫描 diff 出现空位消失 → 可能有人刚在官网订走，联动 booking 的
+// 官网同步提前对账一次（常规同步 30 分钟一轮，官网侧变更落盘太慢）。
+// removed 在此处已剔除 hole 区域（PR #54 沿用上轮数据），不会误触发；
+// 节流（10 分钟/最多 3 次每小时）与放号保护窗在 linked-sync.js 与下方
+// 守卫里，命中即静默跳过（不排队、不补发）。触发不阻塞扫描，结果只记
+// 一行日志；booking 占用时 sync 自行跳过并回 success:false，不绕过。
+function maybeTriggerLinkedSync(name, removedCount) {
+  if (name !== 'edogawa' || removedCount <= 0) return
+  if (isLinkedSyncBlocked(getReleaseReminderConfig(name))) return
+  if (!linkedSyncGate.tryAcquire()) return
+  void (async () => {
+    const r = await requestLinkedSync(BOOKING_HOST)
+    if (r.success) {
+      console.log(`[联动同步] edogawa 消失 ${removedCount} 条 → 官网同步完成（官网 ${r.siteCount} 条，新增 ${r.added}，删除 ${r.removed}，回填 ${r.backfilled}）`)
+    } else {
+      console.log(`[联动同步] edogawa 消失 ${removedCount} 条 → 官网同步未执行：${r.message || '未知原因'}`)
+    }
+  })()
+}
+
+// ========================
 // 扫描（单平台）
 // ========================
 
@@ -2784,6 +2809,9 @@ async function scanPlatform(name, options = {}) {
 
     core.recordStats('added', added)
     core.recordStats('removed', removed)
+
+    // 扫描联动同步（PR #56）：江户川有空位消失 → 联动触发一次官网同步
+    maybeTriggerLinkedSync(name, removed.length)
 
     if (added.length === 0 && removed.length === 0) {
       if (forcePush && !silent) {
