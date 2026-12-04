@@ -778,6 +778,8 @@ module.exports = {
   filterSlotsByConfig,
   resolveCourtGroup,
   mergeContiguousSlots,
+  courtSeq,
+  combinedCourtName,
   getAutoRules,
   filterSlotsAuto,
   buildUcode,

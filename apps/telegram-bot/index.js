@@ -19,6 +19,7 @@ const { formatSlotText, formatReminderButtonLabel, displayCourt, escapeMarkdown 
 const { parseSlotStartDateTimeSafe, parseSlotDayKey, formatTimeDisplay, formatDateDisplayFromIso, toMinutes, slotToken } = require('@tennis-bot/utils')
 const readline = require('readline')
 const { createPollingErrorLogger } = require('./polling-errors')
+const { mergeBookedForDisplay, findDisplayByToken, displayMembers } = require('./booked-merge')
 
 // 时段总小时数：优先 duration（分钟），缺省时按起止时间推算
 function slotHours(d) {
@@ -371,7 +372,9 @@ async function deleteReminderMessagesByUcode(ucode) {
 async function pushBookedReminder() {
   const res = await bookingApi('GET', '/api/booked/schedule')
   if (!res.data?.slots) return
-  const future = res.data.slots.filter(s => eligibleForBookedSummary(s))
+  // PR #57：汇总同样按展示合并计数/成行（合并组任一成员关提醒则整组
+  // 不进汇总——展示记录的 reminderEnabled 已是组内 AND，过滤口径不变）。
+  const future = mergeBookedForDisplay(res.data.slots).filter(s => eligibleForBookedSummary(s))
   if (future.length === 0) return
 
   // 全部平台合并为一条消息推送，不再按平台分开
@@ -392,7 +395,10 @@ async function pushBookedReminder() {
     const h = `📅 已预约提醒（${future.length} 条）${i === 0 ? '' : `\n（第 ${i / CHUNK + 1} 页）`}`
     const sent = await reminderBot.sendMessage(ADMIN_ID, h, { reply_markup: { inline_keyboard: buttons } })
     for (const d of pageSlots) {
-      registerReminderMessage(d.ucode, sent.chat.id, sent.message_id, reminderBot)
+      // 合并行把组内每条底层记录都登记到这条消息（关提醒时整组联动）
+      for (const m of displayMembers(d)) {
+        registerReminderMessage(m.ucode, sent.chat.id, sent.message_id, reminderBot)
+      }
     }
   }
 }
@@ -510,6 +516,10 @@ async function quickStatus(bot, chatId) {
 //   产生 try_del_ / noop_sep。
 // - 条目多时按 Telegram 按钮上限截断（一行一条 = 一条一个按钮），
 //   被截条数在正文注明。
+// - PR #57：江户川拼接场次在展示层合并回预订时的形态（booked-merge.js：
+//   同日 + 同场馆 + 时间首尾相接 → 一条展示记录，计数同口径）；合并行
+//   的取消在底层逐条执行、逐条以官网对账为准（executeGroupCancel），
+//   部分成功只保留未取消的展示行。存储与官网同步不动。
 // 短日期："12.03（木）" → "12/03（木）"；dateDisplay 缺失时由 ISO date 生成。
 function shortRecordDate(d) {
   const disp = d.dateDisplay || formatDateDisplayFromIso(d.date) || d.date || ''
@@ -561,14 +571,17 @@ async function buildFutureBookedView(limit = Infinity, notice = '') {
   const res = await bookingApi('GET', '/api/booked/schedule')
   const slots = res.data?.slots || []
   if (slots.length === 0) return null
-  const list = slots.slice(0, limit)
+  // PR #57：计数与行数都按展示合并后的口径（江户川拼接场次合并为一条，
+  // 与用户预订时看到的形态一致；底层记录条数对用户不可见）。
+  const display = mergeBookedForDisplay(slots)
+  const list = display.slice(0, limit)
   const { buttons, included } = await buildFutureBookedButtons(list)
   const notes = []
   if (notice) notes.push(notice)
   notes.push('点江户川的行即可「🚫 取消预约」（官网真取消）；市川的预约无法在线取消')
   if (included < list.length) notes.push(`…另有 ${list.length - included} 条未显示`)
-  const text = `📚 预约记录（未来 ${included}/${slots.length} 条）\n━━━━━━━━━━━━━━\n${notes.join('\n')}`
-  return { text, buttons, included, total: slots.length }
+  const text = `📚 预约记录（未来 ${included}/${display.length} 条）\n━━━━━━━━━━━━━━\n${notes.join('\n')}`
+  return { text, buttons, included, total: display.length }
 }
 
 // 未来预订全量显示（PR #44 起去掉原先写死的 12 条上限——第 13 条曾被
@@ -649,6 +662,53 @@ async function hasBearOverlap(record) {
   } catch { /* 拿不到行程就跳过提示 */ return false }
 }
 
+// 合并组取消执行（PR #57）：对组内每条底层记录逐个走现有单条取消接口
+// （接口内部已回读官网列表验证消失），全部提交后以最新未来列表对账：
+// 成员全部消失才算全成功；部分成员还在 → partial（附剩余成员的展示
+// 记录，供调用方把行按真实时间段重排）；一个都没取消掉 → failure
+// （msg 取首条失败原因）。绝不凭提交回执假报成功（PR #45 红线）。
+async function executeGroupCancel(members) {
+  const results = []
+  for (const m of members) {
+    const tk = slotToken(m.ucode || m.uid)
+    try {
+      const r = await bookingApi('POST', '/api/booked/cancel', { uid: tk })
+      results.push({ member: m, ok: !!r.data?.success, msg: r.data?.message || '' })
+    } catch (e) {
+      results.push({ member: m, ok: false, msg: e.message })
+    }
+  }
+  const tokenOf = m => slotToken(m.ucode || m.uid)
+  let freshSlots = null
+  try {
+    const sres = await bookingApi('GET', '/api/booked/schedule')
+    freshSlots = sres.data?.slots || []
+  } catch (e) { /* 对账取不到：退回按逐条回执判定 */ }
+  let remaining
+  if (freshSlots) {
+    const present = new Set(freshSlots.map(s => slotToken(s.ucode || s.uid)))
+    remaining = members.filter(m => present.has(tokenOf(m)))
+  } else {
+    remaining = results.filter(r => !r.ok).map(r => r.member)
+  }
+  if (remaining.length === 0) {
+    return { kind: 'success', msg: `已取消全部 ${members.length} 条官网预约` }
+  }
+  if (remaining.length === members.length) {
+    const firstFail = results.find(r => !r.ok)
+    return { kind: 'failure', msg: firstFail?.msg || '取消失败' }
+  }
+  const remainingSet = new Set(remaining.map(tokenOf))
+  const doneLabels = members.filter(m => !remainingSet.has(tokenOf(m))).map(m => shortRecordTag(m)).join('、')
+  const leftLabels = remaining.map(m => shortRecordTag(m)).join('、')
+  const reason = results.find(r => !r.ok && remainingSet.has(tokenOf(r.member)))?.msg || '取消未生效'
+  const notice = `部分取消：${doneLabels} 已取消；${leftLabels} 未取消（${reason}）`
+  const remainingDisplays = freshSlots
+    ? mergeBookedForDisplay(freshSlots).filter(d => displayMembers(d).some(m => remainingSet.has(tokenOf(m))))
+    : []
+  return { kind: 'partial', msg: notice, notice, remainingDisplays }
+}
+
 // ---- 行级变身的键盘手术（PR #48，纯函数，可单测） ----
 // 找到含指定 callback_data 的行下标；找不到返回 -1。
 function findKeyboardRowIndex(rows, callbackData) {
@@ -668,6 +728,14 @@ function removeKeyboardRow(rows, callbackData) {
   const idx = findKeyboardRowIndex(rows, callbackData)
   if (idx < 0) return null
   return rows.filter((_, i) => i !== idx)
+}
+
+// 把含指定 callback_data 的一行换成多行（PR #57：合并行部分取消后，
+// 未取消的底层记录按真实时间段重新成行）；找不到返回 null。
+function replaceKeyboardRowWithRows(rows, callbackData, newRows) {
+  const idx = findKeyboardRowIndex(rows, callbackData)
+  if (idx < 0) return null
+  return [...rows.slice(0, idx), ...newRows, ...rows.slice(idx + 1)]
 }
 
 // 行级确认行：[✅ 确认取消][↩️ 返回]（确认仍走唯一的 cancel_go_ 执行点）
@@ -722,7 +790,9 @@ async function restoreCancelRow(bot, chatId, messageId, rows, token) {
     let newRows = null
     try {
       const res = await bookingApi('GET', '/api/booked/schedule')
-      const record = (res.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
+      // PR #57：按展示合并口径重建——合并行恢复成合并行，单条仍是原行
+      // （单条时展示记录即记录本身，行为与合并前一致）。
+      const record = findDisplayByToken(mergeBookedForDisplay(res.data?.slots || []), token)
       if (record) {
         const pc = await getPlatformConfig(record.platform)
         const btn = buildRecordRowButton(record, pc)
@@ -753,10 +823,14 @@ async function buildCancelConfirmCard(record) {
   const bearNote = (await hasBearOverlap(record))
     ? '\n⚠️ 这场有 Tennis Bear 活动，场地取消后活动需另行处理'
     : ''
+  // PR #57：合并行明示底层官网预约条数（取消在底层逐条执行，用户只看总数）
+  const groupNote = record._groupCount > 1
+    ? `\n📋 这是合并行，确认后将取消 ${record._groupCount} 条官网预约`
+    : ''
   const text =
     `🚫 *确认取消预约？*\n━━━━━━━━━━━━━━\n` +
     `${formatSlotText(record, pc, { style: 'detail', showFee: true })}\n\n` +
-    `⚠️ 取消后立即释放、不可恢复${bearNote}`
+    `⚠️ 取消后立即释放、不可恢复${groupNote}${bearNote}`
   return {
     text,
     replyMarkup: {
@@ -784,7 +858,10 @@ async function quickSchedule(bot, chatId) {
       await bot.sendMessage(chatId, '📅 暂无未开始的预约')
       return
     }
-    const buttons = await Promise.all(slots.map(async d => {
+    // PR #57：日程同样按展示合并计数/成行；合并行的提醒开关整组联动
+    // （见 toggle_remind_ 处理分支）。
+    const display = mergeBookedForDisplay(slots)
+    const buttons = await Promise.all(display.map(async d => {
       const pc = await getPlatformConfig(d.platform)
       return [{
         text: formatToggleButtonLabel(d, pc),
@@ -792,7 +869,7 @@ async function quickSchedule(bot, chatId) {
       }]
     }))
     await bot.sendMessage(chatId,
-      `📅 预约日程（共 ${slots.length} 条）\n━━━━━━━━━━━━━━\n点击切换提醒状态`,
+      `📅 预约日程（共 ${display.length} 条）\n━━━━━━━━━━━━━━\n点击切换提醒状态`,
       { reply_markup: { inline_keyboard: buttons } }
     )
   } catch (e) {
@@ -1598,6 +1675,45 @@ function registerHandlers(bot) {
     if (data.startsWith('toggle_remind_')) {
       const ucode = data.replace('toggle_remind_', '')
       try {
+        // PR #57：合并行整组联动——组内全开 → 全关，否则全开（只对状态
+        // 不一致的成员发切换请求）；单条（含定位不到合并组）走下方原逻辑。
+        let groupEntry = null
+        try {
+          const sres = await bookingApi('GET', '/api/booked/schedule')
+          const disp = findDisplayByToken(mergeBookedForDisplay(sres.data?.slots || []), ucode)
+          if (disp && displayMembers(disp).length > 1) groupEntry = disp
+        } catch (e) { /* 取不到列表就走单条原逻辑 */ }
+        if (groupEntry) {
+          const members = displayMembers(groupEntry)
+          const target = !members.every(m => m.reminderEnabled !== false)
+          let changed = 0
+          for (const m of members) {
+            if ((m.reminderEnabled !== false) === target) continue
+            const r = await bookingApi('POST', '/api/booked/toggle-reminder', { uid: slotToken(m.ucode || m.uid) })
+            if (r.data?.success) changed++
+          }
+          if (changed === 0) {
+            await bot.answerCallbackQuery(query.id, { text: '⚠️ 未找到对应预约' })
+            return
+          }
+          const newBell = target ? '🔔' : '🔕'
+          const rows = query.message.reply_markup?.inline_keyboard || []
+          const newRows = rows.map(row => row.map(btn =>
+            btn.callback_data === data
+              ? { ...btn, text: btn.text.replace('🔔', newBell).replace('🔕', newBell) }
+              : btn
+          ))
+          try {
+            await bot.editMessageReplyMarkup({ inline_keyboard: newRows }, {
+              chat_id: query.message.chat.id,
+              message_id: query.message.message_id
+            })
+          } catch (e) {
+            console.warn('[toggle_remind] 更新消息失败:', e.message)
+          }
+          await bot.answerCallbackQuery(query.id, { text: `${target ? '🔔 已开启提醒' : '🔕 已关闭提醒'}（合并 ${members.length} 条）` })
+          return
+        }
         const res = await bookingApi('POST', '/api/booked/toggle-reminder', { uid: ucode })
         if (!res.data?.success) {
           await bot.answerCallbackQuery(query.id, { text: '⚠️ 未找到对应预约' })
@@ -1699,7 +1815,8 @@ function registerHandlers(bot) {
       }
       try {
         const res = await bookingApi('GET', '/api/booked/schedule')
-        const record = (res.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
+        const slots = res.data?.slots || []
+        let record = slots.find(s => slotToken(s.ucode || s.uid) === token)
         if (!record) {
           await answer({ text: '⚠️ 该预约已不在未来列表中（可能已开始或已取消）', show_alert: true })
           return
@@ -1708,12 +1825,21 @@ function registerHandlers(bot) {
           await answer({ text: '⚠️ 仅江户川预约支持在线取消', show_alert: true })
           return
         }
+        // PR #57：合并行换成展示记录——标签/时段/Tennis Bear 判定都按合并
+        // 后的整段走，底层条数随 _groupCount 带出（单条时即其自身，不变）。
+        record = findDisplayByToken(mergeBookedForDisplay(slots), token) || record
+        const groupCount = record._groupCount || 1
         // Tennis Bear 同场警告随变身 toast 带出（PR #48：不再变整卡，
-        // 警告只进应答文案；toast 是一行短文案，放得下）。
+        // 警告只进应答文案；toast 是一行短文案，放得下）。合并行同时
+        // 明示将取消的官网预约条数。
         const bear = await hasBearOverlap(record)
         await answer(bear
-          ? { text: '⚠️ 这场有 Tennis Bear 活动，取消后活动需另行处理' }
-          : { text: '🚫 请选择「确认取消」或「返回」' })
+          ? { text: groupCount > 1
+              ? `⚠️ 这场有 Tennis Bear 活动，取消后活动需另行处理（合并行：将取消 ${groupCount} 条官网预约）`
+              : '⚠️ 这场有 Tennis Bear 活动，取消后活动需另行处理' }
+          : groupCount > 1
+            ? { text: `🚫 合并行：将取消 ${groupCount} 条官网预约，请选择「确认取消」或「返回」` }
+            : { text: '🚫 请选择「确认取消」或「返回」' })
         // 行级变身：只改键盘——被点那一行在原位置换成
         // [✅ 确认取消][↩️ 返回]，正文与其它行纹丝不动。
         const rows = query.message?.reply_markup?.inline_keyboard || []
@@ -1751,8 +1877,11 @@ function registerHandlers(bot) {
       let restored = false
       try {
         const res = await bookingApi('GET', '/api/booked/schedule')
-        const record = (res.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
+        const slots = res.data?.slots || []
+        let record = slots.find(s => slotToken(s.ucode || s.uid) === token)
         if (record) {
+          // PR #57：恢复的是展示行——合并行恢复成合并行（单条即其自身）
+          record = findDisplayByToken(mergeBookedForDisplay(slots), token) || record
           const pc = await getPlatformConfig(record.platform)
           const newRows = replaceKeyboardRow(rows, `cancel_go_${token}`, [buildRecordRowButton(record, pc)])
           if (newRows) {
@@ -1823,12 +1952,19 @@ function registerHandlers(bot) {
         // 只把确认行换成「⏳ 取消中…」惰性行（PR #48），整卡上下文沿用
         // 整卡改文案（PR #46）。取消要跑数秒，期间不再空白。
         await bot.answerCallbackQuery(query.id, { text: '⏳ 正在向官网取消…' })
-        // 场次短标签（处理中/结果文案用）；取不到不阻断取消本身
+        // 场次短标签（处理中/结果文案用）；取不到不阻断取消本身。
+        // PR #57：标签按展示合并口径（合并行用合并标签）；同时取到合并
+        // 组成员集合，执行段据此逐条取消。
         let label = ''
+        let groupMembers = null
         try {
           const sres = await bookingApi('GET', '/api/booked/schedule')
-          const rec = (sres.data?.slots || []).find(s => slotToken(s.ucode || s.uid) === token)
-          if (rec) label = shortRecordTag(rec)
+          const display = findDisplayByToken(mergeBookedForDisplay(sres.data?.slots || []), token)
+          if (display) {
+            label = shortRecordTag(display)
+            const members = displayMembers(display)
+            if (members.length > 1) groupMembers = members
+          }
         } catch (e) { /* 标签缺失不阻断 */ }
         const labelText = label ? `：${label}` : ''
         if (rowContext) {
@@ -1849,10 +1985,77 @@ function registerHandlers(bot) {
             })
           } catch (e) { /* 处理中状态编辑失败不阻断，继续执行取消 */ }
         }
-        const res = await bookingApi('POST', '/api/booked/cancel', { uid: token })
-        const ok = !!res.data?.success
-        const msg = res.data?.message || (ok ? '已取消' : '取消失败')
-        if (ok) {
+        // 执行取消：单条走原单次提交；合并组逐条提交 + 列表对账
+        // （executeGroupCancel），结果分全成功/全失败/部分成功三类。
+        let ok = false
+        let msg = ''
+        let partial = null
+        if (groupMembers) {
+          const outcome = await executeGroupCancel(groupMembers)
+          ok = outcome.kind === 'success'
+          msg = outcome.msg
+          if (outcome.kind === 'partial') partial = outcome
+        } else {
+          const res = await bookingApi('POST', '/api/booked/cancel', { uid: token })
+          ok = !!res.data?.success
+          msg = res.data?.message || (ok ? '已取消' : '取消失败')
+        }
+        if (partial) {
+          // 部分成功（PR #57，仅合并组）：alert 说明哪条没取消及原因
+          // （二次应答尽力而为）；行内只保留未取消的展示行并按真实
+          // 时间段呈现，正文计数/说明按当前数据刷新——绝不整行假删。
+          try { await bot.answerCallbackQuery(query.id, { text: `⚠️ ${partial.notice}`.slice(0, 200), show_alert: true }) } catch (e) { /* 二次应答被拒则忽略 */ }
+          if (rowContext) {
+            let surgical = null
+            try {
+              const remRows = []
+              for (const d of partial.remainingDisplays) {
+                const pc = await getPlatformConfig(d.platform)
+                remRows.push([buildRecordRowButton(d, pc)])
+              }
+              if (remRows.length > 0) {
+                const baseRows = busyRows || listRows
+                surgical = replaceKeyboardRowWithRows(baseRows, `cancel_busy_${token}`, remRows) ||
+                  replaceKeyboardRowWithRows(baseRows, `cancel_go_${token}`, remRows)
+              }
+            } catch (e) { /* 剩余行构建失败则走整表重渲染兜底 */ }
+            let done = false
+            if (surgical) {
+              try {
+                const view = await buildFutureBookedView(Infinity, `⚠️ ${partial.notice}`)
+                if (view) {
+                  await bot.editMessageText(view.text, {
+                    chat_id: chatId,
+                    message_id: msgId,
+                    reply_markup: { inline_keyboard: surgical }
+                  })
+                  done = true
+                }
+              } catch (e) { /* 退回整表重渲染 */ }
+            }
+            if (!done) {
+              try { await renderFutureBookedInPlace(bot, chatId, msgId, `⚠️ ${partial.notice}`) } catch (e) { /* 作罢，alert 已尽力 */ }
+            }
+          } else if (inPlace) {
+            inplaceCancelCards.delete(cardKey)
+            try {
+              await renderFutureBookedInPlace(bot, chatId, msgId, `⚠️ ${partial.notice}`)
+            } catch (e) {
+              await sendFutureBooked(bot, chatId)
+            }
+          } else {
+            const newText = `⚠️ *部分取消*\n━━━━━━━━━━━━━━\n${partial.notice}`
+            try {
+              await bot.editMessageText(newText, {
+                chat_id: chatId,
+                message_id: msgId,
+                parse_mode: 'Markdown'
+              })
+            } catch (e) {
+              await bot.sendMessage(chatId, newText, { parse_mode: 'Markdown' })
+            }
+          }
+        } else if (ok) {
           inplaceCancelCards.delete(cardKey)
           // 完成 toast 尽力而为（同一 query 的二次应答可能被 Telegram
           // 拒绝，失败无妨——行级删行/整卡结果行才是必达反馈）
@@ -1957,6 +2160,47 @@ function registerHandlers(bot) {
     if (data.startsWith('del_booked_')) {
       const key = data.replace('del_booked_', '')
       try {
+        // PR #57：合并行关提醒整组联动——组内每条底层记录逐个关；
+        // 单条（含定位不到合并组）走下方原逻辑。
+        let groupEntry = null
+        try {
+          const sres = await bookingApi('GET', '/api/booked/schedule')
+          const disp = findDisplayByToken(mergeBookedForDisplay(sres.data?.slots || []), key)
+          if (disp && displayMembers(disp).length > 1) groupEntry = disp
+        } catch (e) { /* 取不到列表就走单条原逻辑 */ }
+        if (groupEntry) {
+          const members = displayMembers(groupEntry)
+          let doneCount = 0
+          for (const m of members) {
+            const r = await bookingApi('POST', '/api/booked/disable-reminder', { uid: slotToken(m.ucode || m.uid) })
+            if (r.data?.success) doneCount++
+          }
+          if (doneCount === 0) {
+            await bot.answerCallbackQuery(query.id, { text: '⚠️ 未找到对应预约记录' })
+            return
+          }
+          const targetCb = `del_booked_${key}`
+          const rows = query.message.reply_markup?.inline_keyboard || []
+          const newRows = rows.filter(row => !row.some(btn => btn.callback_data === targetCb))
+          try {
+            if (newRows.length === 0) {
+              await bot.editMessageText('🔕 本组预约提醒已全部关闭', {
+                chat_id: query.message.chat.id,
+                message_id: query.message.message_id
+              })
+            } else {
+              await bot.editMessageReplyMarkup({ inline_keyboard: newRows }, {
+                chat_id: query.message.chat.id,
+                message_id: query.message.message_id
+              })
+            }
+          } catch (e) {
+            console.warn('[del_booked] 更新消息失败:', e.message)
+          }
+          for (const m of members) pruneReminderIndexForUcode(m.ucode)
+          await bot.answerCallbackQuery(query.id, { text: `🔕 已关闭该组提醒（${members.length} 条）` })
+          return
+        }
         const res = await bookingApi('POST', '/api/booked/disable-reminder', { uid: key })
         if (!res.data?.success) {
           await bot.answerCallbackQuery(query.id, { text: '⚠️ 未找到对应预约记录' })
