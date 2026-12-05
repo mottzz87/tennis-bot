@@ -1143,8 +1143,10 @@ function enrichSlots(slots, platformName, platformConfig) {
 // 周末/祝日在前，周末/祝日与平日各自按 日期+时间 先后
 function sortWeekendOrHolidayFirst(list) {
   return list.slice().sort((a, b) => {
-    const wa = isWeekendOrHoliday(a) ? 0 : 1
-    const wb = isWeekendOrHoliday(b) ? 0 : 1
+    // 头部组 = 周末/祝日 + 平日 19 点档（与持续推送资格 isPersistentPushEligible 同一口径；
+    // 用户 2026-12-05 指出 19-21 的场没在列表顶部——此前排序只认周末/祝日，平日 19 点档漏了）
+    const wa = isPersistentPushEligible(a) ? 0 : 1
+    const wb = isPersistentPushEligible(b) ? 0 : 1
     if (wa !== wb) return wa - wb
     const ta = `${a.date || ''} ${a.start || a.time || ''}`
     const tb = `${b.date || ''} ${b.start || b.time || ''}`
