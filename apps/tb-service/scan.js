@@ -47,7 +47,10 @@ const LEVEL_MIN = 4
 const LEVEL_MAX = 6
 const DAY_CAP = 500
 const EVE_CAP = 700
-const EVE_FROM_HOUR = 17
+// 晚上时段起点按月 = 照明点灯时刻（用户 2026-12-05 指示按官方表写进系统）：
+// 江戸川区・市川市官方表一致——11~1月 16 时、2・3・10月 17 时、4~9月 18 时（船橋・浦安官方未公布起点表，同表近似）
+const EVE_FROM_BY_MONTH = [16, 17, 17, 18, 18, 18, 18, 18, 18, 17, 16, 16] // 下标 = 月-1
+const isEvening = (d) => d.getHours() >= EVE_FROM_BY_MONTH[d.getMonth()]
 const UA = { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15'}
 
 async function materialize(url) {
@@ -246,12 +249,17 @@ if (booked.some(iv => start < iv.end && iv.start < end)) { stats.conflict++; con
 const hours = (end - start) / 3600000
 if (!(hours > 0)) continue
 const per2h = Math.round(price * 2 / hours)
-const cap = start.getHours() < EVE_FROM_HOUR? DAY_CAP: EVE_CAP
+// 按人数分档（用户 2026-12-05 定）：定員 4 人且标题含ダブルス的，白天上限 600、晚上上限 800（均为折 2h 口径）
+const is4Doubles = ev.maxParticipantsNumber === 4 && /ダブルス|ダブ|doubles/i.test(ev.eventTitle || '')
+const dayCap = is4Doubles ? 600 : DAY_CAP
+const eveCap = is4Doubles ? 800 : EVE_CAP
+const cap = isEvening(start) ? eveCap : dayCap
 // 长时场（3–4h，用户 2026-12-05 定）：不用折 2h 上限，改用长时专用口径——
-// 白天看总价：3h ≤750 円 / 4h ≤1000 円（中间时长就近档）；晚上看时均：≤350 円/h
+// 白天看总价：3h ≤750 円 / 4h ≤1000 円（中间时长就近档；4 人双打按 600 口径缩放为 900/1200）；
+// 晚上看时均：≤350 円/h（4 人双打按 800 口径为 ≤400 円/h）
 let pass
 if (hours >= 3 && hours <= 4) {
-pass = start.getHours() < EVE_FROM_HOUR? price <= (hours < 3.5? 750: 1000): (price / hours) <= 350
+pass = isEvening(start) ? (price / hours) <= eveCap / 2 : price <= (hours < 3.5 ? dayCap * 1.5 : dayCap * 2)
 } else {
 pass = per2h <= cap
 }
