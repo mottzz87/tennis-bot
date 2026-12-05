@@ -927,11 +927,19 @@ async function sendTbList(bot, chatId, matches, foot) {
     const wd = '日月火水木金土'[d.getDay()]
     const btn = `🎈 ${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}） ${fmtTbTime(d, e)}・（${m.seats}人）・${m.hours}h・${m.price}円`
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
+    // 有主催头像时整条发成照片消息（头像图 + 第一行作 caption + 按钮），头像加载失败回退纯文本
     const head = [m.organizer, (m.keywords || []).join('・'), m.surface].filter(Boolean).join('｜') || m.title
-    await bot.sendMessage(chatId, head, {
-      reply_markup: { inline_keyboard: [[{ text: btn, url: m.url }]] },
-      disable_web_page_preview: true
-    })
+    const markup = { inline_keyboard: [[{ text: btn, url: m.url }]] }
+    let sent = false
+    if (m.organizerImage) {
+      try {
+        await bot.sendPhoto(chatId, m.organizerImage, { caption: head, reply_markup: markup })
+        sent = true
+      } catch { sent = false }
+    }
+    if (!sent) {
+      await bot.sendMessage(chatId, head, { reply_markup: markup, disable_web_page_preview: true })
+    }
     await new Promise(r => setTimeout(r, 150))
   }
 }

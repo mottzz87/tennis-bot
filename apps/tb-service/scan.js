@@ -41,6 +41,8 @@ const PLACES = [
 ['0100760007', '塩焼中央公園テニスコート'],
 ['0100760008', '行徳中央公園テニスコート']
 ]
+// 自己主催的活动不收（用户本人，TennisBear 昵称）
+const SELF_NAMES = ['とうや']
 const LEVEL_MIN = 4
 const LEVEL_MAX = 6
 const DAY_CAP = 500
@@ -180,6 +182,7 @@ if (/満員|締切/.test(tri)) return false
 if (e.lessonFlg || e.pickleballFlg || e.trialFlg) return false
 if (!e.minLevel ||!e.maxLevel) return false
 if (!(e.minLevel.id >= LEVEL_MIN && e.maxLevel.id <= LEVEL_MAX)) return false
+if (e.organizer?.name && SELF_NAMES.includes(e.organizer.name)) return false // 自己主催
 if (isWomenOnly(e.eventTitle)) return false
 if (/ジュニア/.test(String(e.eventTitle || ''))) return false
 return true
@@ -233,6 +236,7 @@ const dx = await materialize(`https://www.tennisbear.net/event/${e.id}/info`)
 ev = dx.state?.feature?.event?.eventDetail?.EventDetail?.event
 } catch { continue}
 if (!ev) continue
+if (ev.organizer?.name && SELF_NAMES.includes(ev.organizer.name)) continue // 自己主催（详情侧兜底）
 if (ev.isFull || ev.callOff || ev.isAfterDeadline) continue
 const price = ev.priceOverview
 if (price == null) { stats.noPrice++; continue}
@@ -250,6 +254,7 @@ title: ev.eventTitle,
 keywords: extractKeywords(ev.eventTitle),
 surface: extractSurface(`${ev.eventTitle}\n${ev.eventContents || ''}`),
 organizer: ev.organizer?.name || e.organizer?.name || '',
+organizerImage: ev.organizer?.imageUrl || e.organizer?.imageUrl || '',
 place: ev.place?.name || e.place?.name || '',
 start: ev.startDateTime,
 end: ev.endDateTime,
