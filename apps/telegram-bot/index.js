@@ -971,6 +971,7 @@ async function tbRenderStrip(m, head) {
         '(', av, '-resize', '84x84^', '-gravity', 'center', '-extent', '84x84',
           '(', '-size', '84x84', 'xc:black', '-fill', 'white', '-draw', 'circle 42,42 42,3', ')',
           '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
+        '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
         '-gravity', 'west', '-geometry', '+12+10', '-composite',
         '-font', tbFontPath(), '-pointsize', String(size), '-fill', '#26221F',
         '-gravity', 'west', '-annotate', '+110+0', head,
