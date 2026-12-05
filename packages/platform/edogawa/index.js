@@ -189,9 +189,16 @@ class EdogawaAdapter {
     // 合并前的原始小时格：monitor 用它在「查看空位」里按其它阈值临时重合并，
     // 这样按 3h/4h 查看无需改配置、也无需重新抓取。双 session 时为两分片之和。
     this.rawCells = slots
-    const merged = core.mergeContiguousSlots(slots, this._minMinutes, this._goldenFilter)
+    // MERGE_PREFER_HOURS>0（用户 2026-12-06 定）：优先块长切块（3h 优先、4h 切 2+2、
+    // 不保留黄金断点）；未配置时走经典最长合并 + 黄金断点。
+    const preferMin = Number(platformConfig.MERGE_PREFER_HOURS) > 0 ? Number(platformConfig.MERGE_PREFER_HOURS) * 60 : 0
+    const merged = preferMin > 0
+      ? core.mergePreferChunks(slots, preferMin, this._minMinutes)
+      : core.mergeContiguousSlots(slots, this._minMinutes, this._goldenFilter)
     if (merged.length !== slots.length) {
-      const goldenNote = this._goldenFilter.length ? `, 黄金时段 ${this._goldenFilter.join('/')}` : ''
+      const goldenNote = preferMin > 0
+        ? `, 优先 ${preferMin / 60}h 切块`
+        : (this._goldenFilter.length ? `, 黄金时段 ${this._goldenFilter.join('/')}` : '')
       console.log(`[edogawa] 合并连续时段: ${slots.length} → ${merged.length} (阈值 ${this._minMinutes / 60}h${goldenNote})`)
     }
     console.log(`[edogawa] 计算耗时: ${formatElapsed(Date.now() - calcStart)}`)

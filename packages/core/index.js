@@ -346,6 +346,113 @@ function mergeExactChunks(slots, chunkMinutes) {
 
 // 拼接顺序的场地序列：连续同一场地合并为"N字母"，N>1 才带小时数
 // （Ａ面12-13+Ａ面13-14 → "2A"；Ａ面12-13+Ｂ面13-14 → "AB"）
+
+// 优先块长切块（用户 2026-12-06 定，江户川主流水线用）：同面连续段先按 preferMinutes
+// 贪心切，余段按规则收尾——4h 余段切 2+2（不切 3+1 浪费 1h），3h 成块，2h 成块，
+// 不足 minMinutes 的尾巴丢弃；不保留黄金时段断点（整段连续切）。同面凑不满
+// minMinutes 的格进阶段二跨面拼接，成链后用同一套切法。preferMinutes 应为
+// minMinutes 的整数倍附近取值（现行 180/120），切块按累计分钟对齐到整块边界。
+function mergePreferChunks(slots, preferMinutes, minMinutes) {
+  if (!Array.isArray(slots) || slots.length === 0 || !(preferMinutes > 0) || !(minMinutes > 0)) return []
+
+  const out = []
+  const leftover = []
+
+  const buildMerged = run => {
+    const totalMin = run.reduce((a, s) => a + Number(s.duration || 60), 0)
+    const courts = courtSeq(run)
+    return {
+      platform: run[0].platform,
+      place: run[0].place,
+      court: combinedCourtName(run, courts),
+      date: run[0].date,
+      start: run[0].start,
+      end: run[run.length - 1].end,
+      duration: totalMin,
+      available: true,
+      courts,
+      group: run[0].group
+    }
+  }
+
+  const chainRuns = list => {
+    const runs = []
+    let run = []
+    for (const s of list.slice().sort((a, b) => String(a.start).localeCompare(String(b.start)))) {
+      const prev = run[run.length - 1]
+      if (prev && prev.end !== s.start) { runs.push(run); run = [] }
+      run.push(s)
+    }
+    if (run.length) runs.push(run)
+    return runs
+  }
+
+  const totalOf = run => run.reduce((a, s) => a + Number(s.duration || 60), 0)
+
+  // 一段总长 T 的切块计划（分钟数组）：贪心 prefer，余段 4h→2+2、3h→3、2h→2、<2h 丢弃
+  const planPieces = (T) => {
+    const sizes = []
+    let rem = T
+    while (rem > preferMinutes + minMinutes) { sizes.push(preferMinutes); rem -= preferMinutes }
+    if (rem === minMinutes * 2 && minMinutes * 2 !== preferMinutes) {
+      sizes.push(minMinutes, minMinutes)
+    } else if (rem >= preferMinutes) {
+      sizes.push(preferMinutes); rem -= preferMinutes
+      if (rem >= minMinutes) sizes.push(rem >= preferMinutes ? preferMinutes : rem)
+    } else if (rem >= minMinutes) {
+      sizes.push(rem)
+    }
+    return sizes
+  }
+
+  const cutRun = run => {
+    const sizes = planPieces(totalOf(run))
+    const pieces = []
+    let idx = 0
+    for (const size of sizes) {
+      const piece = []
+      let acc = 0
+      while (idx < run.length && acc < size) { piece.push(run[idx]); acc += Number(run[idx].duration || 60); idx++ }
+      if (piece.length && acc >= minMinutes) pieces.push(piece)
+    }
+    return pieces
+  }
+
+  // 阶段一：同场地同面连续段切块；整段不足 minMinutes 的进阶段二
+  const groups = new Map()
+  for (const s of slots) {
+    const key = `${s.place}|${s.date}|${s.court}`
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(s)
+  }
+  for (const list of groups.values()) {
+    for (const run of chainRuns(list)) {
+      if (totalOf(run) >= minMinutes) {
+        for (const piece of cutRun(run)) out.push(buildMerged(piece))
+      } else {
+        leftover.push(...run)
+      }
+    }
+  }
+
+  // 阶段二：跨面拼接（同场地+日期+组），成链后同样切块
+  const looseGroups = new Map()
+  for (const s of leftover) {
+    const key = `${s.place}|${s.date}|${s.group || ''}`
+    if (!looseGroups.has(key)) looseGroups.set(key, [])
+    looseGroups.get(key).push(s)
+  }
+  for (const list of looseGroups.values()) {
+    for (const run of chainRuns(list)) {
+      if (totalOf(run) >= minMinutes) {
+        for (const piece of cutRun(run)) out.push(buildMerged(piece))
+      }
+    }
+  }
+
+  return out
+}
+
 function courtSeq(run) {
   const groups = []
   for (const s of run) {
@@ -872,6 +979,7 @@ module.exports = {
   resolveCourtGroup,
   mergeContiguousSlots,
   mergeExactChunks,
+  mergePreferChunks,
   courtSeq,
   combinedCourtName,
   getAutoRules,
