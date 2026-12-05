@@ -918,8 +918,8 @@ async function sendTbList(bot, chatId, matches, foot) {
     await bot.sendMessage(chatId, `TennisBear 符合活动\n当前没有符合条件的活动\n${foot}`)
     return
   }
-  const list = matches.slice(0, 12)
-  const more = matches.length > 12 ? `（还有 ${matches.length - 12} 场未列出）` : ''
+  const list = matches.slice(0, 40)
+  const more = matches.length > 40 ? `（还有 ${matches.length - 40} 场未列出）` : ''
   await bot.sendMessage(chatId, `TennisBear 符合活动（共 ${matches.length} 场）${more}\n${foot}`)
   for (const m of list) {
     const d = new Date(m.start)
