@@ -906,9 +906,9 @@ function shortPlace(name) {
   return String(name || '').replace(/テニスコート$/, '').replace(/公園$/, '')
 }
 
-// 时间格式（用户定）：9-11 这种整点写法，有分钟才带分钟
+// 时间格式：与既有抢场按钮一致（截图样式）——08-10 零填充整点写法，有分钟才带分钟
 function fmtTbTime(d, e) {
-  const p = (x) => x.getMinutes() ? `${x.getHours()}:${String(x.getMinutes()).padStart(2, '0')}` : `${x.getHours()}`
+  const p = (x) => `${String(x.getHours()).padStart(2, '0')}${x.getMinutes() ? ':' + String(x.getMinutes()).padStart(2, '0') : ''}`
   return `${p(d)}-${p(e)}`
 }
 
@@ -925,7 +925,7 @@ async function sendTbList(bot, chatId, matches, foot) {
     const d = new Date(m.start)
     const e = new Date(m.end)
     const wd = '日月火水木金土'[d.getDay()]
-    const btn = `${shortPlace(m.place)} ${d.getMonth() + 1}/${d.getDate()}(${wd}) ${fmtTbTime(d, e)} （${m.seats}人）｜${m.price}円｜${m.hours}h`
+    const btn = `🏆 ${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}） ${fmtTbTime(d, e)}・（${m.seats}人）・${m.hours}h・${m.price}円`
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
     const head = [m.organizer, (m.keywords || []).join('・'), m.surface].filter(Boolean).join('｜') || m.title
     await bot.sendMessage(chatId, head, {
