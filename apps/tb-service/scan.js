@@ -60,7 +60,7 @@ vm.runInContext(`window.__NUXT__=${m[1]}`, sandbox, { timeout: 10000})
 return sandbox.window.__NUXT__
 }
 
-function loadBookedIntervals(now) {
+async function loadBookedIntervals(now) {
 const fs = require('fs')
 const path = require('path')
 const candidates = [
@@ -69,19 +69,26 @@ path.join(__dirname, '../../data/bookedSlots.json'),
 path.join(process.env.HOME, 'apps/tennis-bot/data/bookedSlots.json')
 ].filter(Boolean)
 const file = candidates.find(f => fs.existsSync(f))
-let arr
+let arr = null
+if (file) {
+try { arr = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { arr = null }
+}
+if (arr == null) {
+// 本地无文件时（如服务跑在监控机）：从预订机 booking-service 的日程接口取（形状与 bookedSlots 相同）
+const api = process.env.TB_BOOKED_API || 'http://osg22.3188888.xyz:6500/api/booked/schedule'
 try {
-if (!file) throw new Error('not found')
-arr = JSON.parse(fs.readFileSync(file, 'utf8'))
-} catch {
-console.error(`[warn] 读不到已预约文件（候选：${candidates.join(' / ')}），跳过冲突过滤`)
+const res = await fetch(api, { signal: AbortSignal.timeout(15000) })
+arr = await res.json()
+} catch (e) {
+console.error(`[warn] 已预约数据获取失败（文件与接口都不可用：${e.message}），跳过冲突过滤`)
 return []
+}
 }
 if (!Array.isArray(arr)) arr = arr.slots || arr.items || []
 const out = []
 for (const b of arr) {
 if (!b?.date || !b?.time) continue
-const m = String(b.time).match(/^(\d{1,2})-(\d{1,2})$/)
+const m = String(b.time).match(/^(\d{1,2})(?::\d{2})?-(\d{1,2})(?::\d{2})?$/)
 if (!m) continue
 const start = new Date(`${b.date}T${String(m[1]).padStart(2, '0')}:00:00+09:00`)
 const end = new Date(`${b.date}T${String(m[2]).padStart(2, '0')}:00:00+09:00`)
@@ -142,7 +149,7 @@ until = new Date(new Date(y, mo + 1, 12, 23, 59, 59).getTime())
 }
 const days = Math.round((until - now) / 86400000)
 const stats = { listed: 0, passedList: 0, noPrice: 0, overCap: 0, conflict: 0 }
-const booked = loadBookedIntervals(now)
+const booked = await loadBookedIntervals(now)
 const candidates = []
 for (const [code, name] of PLACES) {
 let nx

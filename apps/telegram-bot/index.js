@@ -111,7 +111,7 @@ async function doBook(bot, chatId, ucode, progressMsgId) {
 
 const MONITOR_HOST = process.env.MONITOR_HOST || 'http://localhost:3000'
 const BOOKING_HOST = process.env.BOOKING_HOST || 'http://localhost:4000'
-const TB_HOST = process.env.TB_API_URL || 'http://osg22.3188888.xyz:6510'
+const TB_HOST = process.env.TB_API_URL || 'http://localhost:6510'
 
 // 收集所有 Bot Token：BOT_TOKEN + 所有 <PLATFORM>_BOT_TOKEN，去重
 function collectBotTokens() {

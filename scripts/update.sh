@@ -92,6 +92,13 @@ monitor)
             --name tennis_bot >/dev/null
     fi
 
+    if pm2 describe tennis_tb >/dev/null 2>&1; then
+        pm2 restart tennis_tb >/dev/null
+    else
+        pm2 start apps/tb-service/index.js \
+            --name tennis_tb >/dev/null
+    fi
+
     ;;
 
 booking)
@@ -103,12 +110,8 @@ booking)
             --name tennis_book >/dev/null
     fi
 
-    if pm2 describe tennis_tb >/dev/null 2>&1; then
-        pm2 restart tennis_tb >/dev/null
-    else
-        pm2 start apps/tb-service/index.js \
-            --name tennis_tb >/dev/null
-    fi
+    # tb-service 已迁到监控机（6510 端口云端未放行，改走同机 localhost）；清掉预订机上的旧实例
+    pm2 delete tennis_tb >/dev/null 2>&1 || true
 
     ;;
 

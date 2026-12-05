@@ -1,5 +1,7 @@
 /**
- * TennisBear 扫描服务（tennis_tb，跑在预订机 wanzi22）
+ * TennisBear 扫描服务（tennis_tb，跑在监控机 wanzi21，与 telegram-bot 同机走 localhost）
+ * （曾计划放预订机，但新开 6510 端口云端未放行；已预约数据由 scan.js 经
+ *   booking-service 日程接口获取，本机文件存在时优先读文件。）
  *
  * 静默扫描：每小时扫一轮（间隔可调），只保存当前符合活动，不主动推送；
  * 用户在 Telegram 控制面板点「🎾 活动列表」时，telegram-bot 调本服务接口取列表。
