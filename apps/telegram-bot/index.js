@@ -1050,8 +1050,8 @@ async function sendTbList(bot, chatId, matches, foot) {
     const wd = '日月火水木金土'[d.getDay()]
     // 祝日补充标记（用户定）：祝日时星期后加「祝」，如（月祝）；scan 侧已带 holiday 名
     // 信息行拆两段：尾段（小时数+金额）在卡图里放大加粗（用户定），btn 为整行（回退文字用）
-    const infoMain = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}${m.holiday ? '祝' : ''}）${fmtTbTime(d, e)}・${m.seats}`
-    const infoTail = `・${m.hours}h・${m.price}円`
+    const infoMain = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}${m.holiday ? '祝' : ''}）${fmtTbTime(d, e)}・${m.seats}・`
+    const infoTail = `${m.hours}h・${m.price}円`
     const btn = infoMain + infoTail
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
     // 整卡版（用户 2026-12-05 定）：头像+第一行+信息行全画进卡图；caption 只放信息行且整行做成
