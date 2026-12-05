@@ -1112,10 +1112,11 @@ async function sendBookButtons(bot, chatId, slots, header) {
         isPersistentPushEnabled(config.getEffective('PERSISTENT_PUSH_ENABLED', d.platform))
       rows.push([{ text: enabled ? '🔔' : '🔕', callback_data: `bell_${slotToken(d.ucode)}` }])
     }
-    // header 为空 = 无文字行（用户 2026-12-05 定）：Telegram 文本不可为空，用零宽空格占位，
-    // 推送里只剩按钮（按钮自带场地/日期/时间），分页后缀同样不加
+    // header 为空 = 无文字行（用户 2026-12-05 定）：Telegram 文本不可为空，需占位字符。
+    // 注意：零宽空格 U+200B 是格式字符（Cf 类），会被 Telegram 判空报 400（2026-12-05 23:37 实测
+    // 吃掉一条市川新增推送）；改用盲文字形 U+2800（So 类符号，非空白非格式字符，渲染为空白）。
     const headText = header && String(header).trim() ? String(header) : null
-    const h = !headText ? '\u200B' : (i === 0 ? headText : `${headText}\n（第 ${i / MAX_INLINE_BUTTONS + 1} 页）`)
+    const h = !headText ? '\u2800' : (i === 0 ? headText : `${headText}\n（第 ${i / MAX_INLINE_BUTTONS + 1} 页）`)
     await bot.sendMessage(chatId, h, { reply_markup: { inline_keyboard: rows } })
   }
 }
