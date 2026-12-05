@@ -247,10 +247,15 @@ const hours = (end - start) / 3600000
 if (!(hours > 0)) continue
 const per2h = Math.round(price * 2 / hours)
 const cap = start.getHours() < EVE_FROM_HOUR? DAY_CAP: EVE_CAP
-// 长时场补充规则（用户 2026-12-05 定）：3–4 小时的场次，时均单价 ≤350 円也放行
-//（这类场折 2h 单价会超常规上限，但按小时算便宜）；与常规上限是「或」的关系
-const longOk = hours >= 3 && hours <= 4 && (price / hours) <= 350
-if (per2h > cap &&!longOk) { stats.overCap++; continue}
+// 长时场（3–4h，用户 2026-12-05 定）：不用折 2h 上限，改用长时专用口径——
+// 白天看总价：3h ≤700 円 / 4h ≤1000 円（中间时长就近档）；晚上看时均：≤350 円/h
+let pass
+if (hours >= 3 && hours <= 4) {
+pass = start.getHours() < EVE_FROM_HOUR? price <= (hours < 3.5? 700: 1000): (price / hours) <= 350
+} else {
+pass = per2h <= cap
+}
+if (!pass) { stats.overCap++; continue}
 matches.push({
 id: ev.id,
 title: ev.eventTitle,
