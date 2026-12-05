@@ -1030,7 +1030,8 @@ async function sendTbList(bot, chatId, matches, foot) {
     const d = new Date(m.start)
     const e = new Date(m.end)
     const wd = '日月火水木金土'[d.getDay()]
-    const btn = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}）${fmtTbTime(d, e)}・${m.seats}・${m.hours}h・${m.price}円`
+    // 祝日补充标记（用户定）：祝日时星期后加「祝」，如（月祝）；scan 侧已带 holiday 名
+    const btn = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}${m.holiday ? '祝' : ''}）${fmtTbTime(d, e)}・${m.seats}・${m.hours}h・${m.price}円`
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
     // 整卡版（用户 2026-12-05 定）：头像+第一行+信息行全画进卡图；caption 只放信息行且整行做成
     // text_link 直达活动页（点文字行跳转、无弹框、不露原始 URL）。图片本身点击只能开看图器，

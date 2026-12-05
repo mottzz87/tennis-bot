@@ -155,15 +155,15 @@ if (singles &&!doubles) return '单打'
 return '双打' // 两者都提或都没提：多数为双打练习/比赛，默认按双打对待
 }
 
-// 日本祝日表（'YYYY-MM-DD' 集合）：拉取失败则只按周六日判断，不阻断扫描
+// 日本祝日表（Map 'YYYY-MM-DD' → 祝日名）：拉取失败则只按周六日判断，不阻断扫描
 async function loadHolidays() {
 try {
 const res = await fetch('https://holidays-jp.github.io/api/v1/date.json', { signal: AbortSignal.timeout(15000) })
 const j = await res.json()
-return new Set(Object.keys(j))
+return new Map(Object.entries(j))
 } catch (e) {
 console.error(`[warn] 祝日表拉取失败（${e.message}），仅按周六日判断周末`)
-return new Set()
+return new Map()
 }
 }
 
@@ -256,6 +256,7 @@ surface: extractSurface(`${ev.eventTitle}\n${ev.eventContents || ''}`),
 organizer: ev.organizer?.name || e.organizer?.name || '',
 organizerImage: ev.organizer?.imageUrl || e.organizer?.imageUrl || '',
 place: ev.place?.name || e.place?.name || '',
+holiday: holidays.get(ev.startDateTime.slice(0, 10)) || null,
 start: ev.startDateTime,
 end: ev.endDateTime,
 hours,
