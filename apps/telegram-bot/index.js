@@ -949,24 +949,31 @@ async function tbFindMagick() {
 
 // 文字层：单独渲染后 -trim 到墨迹边界，返回墨迹的真实宽高——定位一律按墨迹算，
 // 不再靠 annotate 基线偏移猜位置（服务器 IM 版本/字体度量差异曾让整块文字下沉，用户三度指出）
-async function tbTextLayer(bin, font, text, size, fill, dir, tag) {
+async function tbTextLayer(bin, font, text, size, fill, dir, tag, strokeW = 0) {
   const fs = require('fs'); const path = require('path')
   const { execFile } = require('child_process')
   const run = (args) => new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
   const raw = path.join(dir, `${tag}-raw.png`)
   const out = path.join(dir, `${tag}.png`)
-  await run(['-size', '1100x160', 'xc:none', '-font', font, '-pointsize', String(size), '-fill', fill,
-    '-gravity', 'northwest', '-annotate', '+4+110', text, raw])
+  const draw = ['-size', '1100x160', 'xc:none', '-font', font, '-pointsize', String(size), '-fill', fill]
+  if (strokeW > 0) draw.push('-stroke', fill, '-strokewidth', String(strokeW)) // 伪粗体：同色细描边加粗（子集字体只有常规字重）
+  draw.push('-gravity', 'northwest', '-annotate', '+4+110', text, raw)
+  await run(draw)
+  // 裁切框 %@ = 墨迹在原画布的位置；基线在原画布 y=110，由此算墨迹的基线上/下高度，供多层拼行对齐基线
+  const geom = await new Promise((resolve, reject) => execFile(bin, [raw, '-trim', '-format', '%@', 'info:'], { timeout: 15000 }, (e, so) => e ? reject(e) : resolve(String(so).trim())))
+  const mm = /(\d+)x(\d+)\+(\d+)\+(\d+)/.exec(geom)
   await run([raw, '-trim', '+repage', out])
   const buf = fs.readFileSync(out)
-  return { file: out, w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) }
+  const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20)
+  const top = mm ? parseInt(mm[4], 10) : 110 - h
+  return { file: out, w, h, above: 110 - top, below: h - (110 - top) }
 }
 
-async function tbRenderCard(m, head, info) {
+async function tbRenderCard(m, head, infoMain, infoTail) {
   try {
     const bin = await tbFindMagick()
     if (!bin || !m.organizerImage) return null
-    const key = `${m.organizerImage}|${head}|${info}`
+    const key = `${m.organizerImage}|${head}|${infoMain}|${infoTail}`
     const hit = tbStripCache.get(key)
     if (hit) return hit
     const fs = require('fs'); const os = require('os'); const path = require('path')
@@ -979,21 +986,31 @@ async function tbRenderCard(m, head, info) {
       const av = path.join(dir, 'av.img')
       fs.writeFileSync(av, Buffer.from(await res.arrayBuffer()))
       // 列表行结构（用户定稿）：左圆角方头像，右列两行；第一行墨迹顶边与头像上沿对准（用户明示）。
-      // 主次：第一行中灰稍小，第二行深色稍大（用户定）。背景透明（xc:none）。
-      // 字号先按估宽给，再按墨迹实测宽收敛（右列预算 594）
+      // 主次：第一行中灰稍小；第二行深色稍大，尾部的小时数与金额再放大一号并伪粗体（用户定）。
+      // 背景透明（xc:none）。字号先按估宽给，再按墨迹实测宽收敛（右列预算 594）
       const font = tbFontPath()
       const BUDGET = 594
       const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
-      let sizeC = Math.max(20, Math.min(30, Math.floor(BUDGET / Math.max(unitsOf(info), 1))))
+      const infoAll = infoMain + infoTail
+      let sizeC = Math.max(20, Math.min(30, Math.floor(BUDGET / Math.max(unitsOf(infoAll), 1))))
+      let sizeTail = sizeC + 2
+      const renderRow = async () => {
+        const sw = Math.max(0.6, sizeTail * 0.03)
+        const main = await tbTextLayer(bin, font, infoMain, sizeC, '#1F1B16', dir, 's')
+        const tail = await tbTextLayer(bin, font, infoTail, sizeTail, '#1F1B16', dir, 'x', sw)
+        return { main, tail }
+      }
+      let { main, tail } = await renderRow()
+      while (main.w + tail.w > BUDGET && sizeC > 15) { sizeC -= 1; sizeTail -= 1; ({ main, tail } = await renderRow()) }
       let sizeT = Math.max(19, Math.min(32, Math.floor(BUDGET / Math.max(unitsOf(head), 1)), sizeC - 2))
       let title = await tbTextLayer(bin, font, head, sizeT, '#6E6A63', dir, 't')
       while (title.w > BUDGET && sizeT > 15) { sizeT -= 2; title = await tbTextLayer(bin, font, head, sizeT, '#6E6A63', dir, 't') }
-      let sub = await tbTextLayer(bin, font, info, sizeC, '#1F1B16', dir, 's')
-      while (sub.w > BUDGET && sizeC > 15) { sizeC -= 2; sub = await tbTextLayer(bin, font, info, sizeC, '#1F1B16', dir, 's') }
       const gap = Math.round(sizeT * 0.55)
-      const blockH = title.h + gap + sub.h
+      const rowH = Math.max(main.above, tail.above) + Math.max(main.below, tail.below)
+      const blockH = title.h + gap + rowH
       const avTop = blockH <= 76 ? 16 : Math.round((blockH - 76) / 2) + 16
       const H = avTop + Math.max(76, blockH) + 16
+      const rowTop = avTop + title.h + gap
       const out = path.join(dir, 'card.png')
       const args = [
         '-size', `720x${H}`, 'xc:none',
@@ -1003,7 +1020,8 @@ async function tbRenderCard(m, head, info) {
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
         '-gravity', 'northwest', '-geometry', `+16+${avTop}`, '-composite',
         title.file, '-gravity', 'northwest', '-geometry', `+110+${avTop}`, '-composite',
-        sub.file, '-gravity', 'northwest', '-geometry', `+110+${avTop + title.h + gap}`, '-composite',
+        main.file, '-gravity', 'northwest', '-geometry', `+110+${rowTop}`, '-composite',
+        tail.file, '-gravity', 'northwest', '-geometry', `+${110 + main.w}+${rowTop + (main.above - tail.above)}`, '-composite',
         out
       ]
       await run(args)
@@ -1031,14 +1049,17 @@ async function sendTbList(bot, chatId, matches, foot) {
     const e = new Date(m.end)
     const wd = '日月火水木金土'[d.getDay()]
     // 祝日补充标记（用户定）：祝日时星期后加「祝」，如（月祝）；scan 侧已带 holiday 名
-    const btn = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}${m.holiday ? '祝' : ''}）${fmtTbTime(d, e)}・${m.seats}・${m.hours}h・${m.price}円`
+    // 信息行拆两段：尾段（小时数+金额）在卡图里放大加粗（用户定），btn 为整行（回退文字用）
+    const infoMain = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}${m.holiday ? '祝' : ''}）${fmtTbTime(d, e)}・${m.seats}`
+    const infoTail = `・${m.hours}h・${m.price}円`
+    const btn = infoMain + infoTail
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
     // 整卡版（用户 2026-12-05 定）：头像+第一行+信息行全画进卡图；caption 只放信息行且整行做成
     // text_link 直达活动页（点文字行跳转、无弹框、不露原始 URL）。图片本身点击只能开看图器，
     // Telegram 不给 bot 挂跳转——这是平台限制。合成不可用时回退纯文字三行（链接行兜底）。
     const head = [m.organizer, (m.keywords || []).join('・'), m.surface].filter(Boolean).join('｜') || m.title
     let sent = false
-    const card = await tbRenderCard(m, head, btn)
+    const card = await tbRenderCard(m, head, infoMain, infoTail)
     if (card) {
       try {
         // caption 直接放原始 URL（用户 2026-12-05 定）：可见链接在 Telegram 直达不弹框；
