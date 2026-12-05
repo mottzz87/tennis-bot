@@ -1015,12 +1015,9 @@ async function sendTbList(bot, chatId, matches, foot) {
     const card = await tbRenderCard(m, head, btn)
     if (card) {
       try {
-        // caption_entities 必须自行 JSON 序列化：sendPhoto 走 qs 通道，库只对 form 通道做 entities 修复，
-        // 传对象会被序列化成废串、链接实体被 Telegram 丢弃（2026-12-05 用户实测无链接后定位）
-        await bot.sendPhoto(chatId, card, {
-          caption: btn,
-          caption_entities: JSON.stringify([{ type: 'text_link', offset: 0, length: btn.length, url: m.url }])
-        })
+        // caption 直接放原始 URL（用户 2026-12-05 定）：可见链接在 Telegram 直达不弹框；
+        // 文字伪装链接（text_link 实体/URL 按钮）因目的地不可见，客户端会弹二次确认——不用。
+        await bot.sendPhoto(chatId, card, { caption: m.url })
         sent = true
       } catch { sent = false }
     }
