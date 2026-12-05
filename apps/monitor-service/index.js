@@ -2085,8 +2085,10 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
     const places = [...byPlace.keys()]
 
     // 单场地且空位少 → 直接全部 book 按钮（周末在前，保持一键预约）
+    // title 为空（新增通知，用户 2026-12-05 定去掉提示行）→ 用场地行作标题
     if (places.length === 1 && list.length <= MAX_INLINE_BUTTONS) {
-      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(list), title)
+      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(list),
+        title || `${placeEmoji(places[0])} ${placeShort(places[0])}（${list.length} 个）`)
       sentCount += list.length
       continue
     }
@@ -2099,7 +2101,9 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
       botInstance,
       chatId,
       firstSlots,
-      `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(firstPlace)} ${placeShort(firstPlace)}（${byPlace.get(firstPlace).length} 个）`
+      title
+        ? `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(firstPlace)} ${placeShort(firstPlace)}（${byPlace.get(firstPlace).length} 个）`
+        : `${placeEmoji(firstPlace)} ${placeShort(firstPlace)}（${byPlace.get(firstPlace).length} 个）`
     )
 
     const rest = places.slice(1)
@@ -2109,7 +2113,9 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
         botInstance,
         chatId,
         sortWeekendOrHolidayFirst(pSlots),
-        `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(p)} ${placeShort(p)}（${pSlots.length} 个）`
+        title
+          ? `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(p)} ${placeShort(p)}（${pSlots.length} 个）`
+          : `${placeEmoji(p)} ${placeShort(p)}（${pSlots.length} 个）`
       )
     }
 
@@ -2127,7 +2133,7 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
       }])
       await botInstance.sendMessage(
         chatId,
-        `${title}\n━━━━━━━━━━━━━━\n${restRows.join('\n')}`,
+        title ? `${title}\n━━━━━━━━━━━━━━\n${restRows.join('\n')}` : restRows.join('\n'),
         { reply_markup: { inline_keyboard: restButtons } }
       )
     }
@@ -2852,7 +2858,7 @@ async function scanPlatform(name, options = {}) {
       }
       if (config.getEffective('NOTIFY_ADDED', name) !== false) {
         console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送新增通知 ${added.length}`)
-        await sendTelegram(added, currentVersion, '✨ 有新场地！点击直接预约', { weekendOnly })
+        await sendTelegram(added, currentVersion, '', { weekendOnly })
       }
       await autoBookPlatform(name, added, platformConfig, trace)
     }
