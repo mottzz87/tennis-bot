@@ -2812,11 +2812,33 @@ async function scanPlatform(name, options = {}) {
       return { platform: name, place, court, date, time, uid: k }
     })
 
+    // 静默移出（用户 2026-12-06 定）：消失原因不是被订走、而是「滑出扫描窗口」
+    // （江户川 SCAN_START_OFFSET 使窗口起点随日期滑动，零点一过整批掉出，2026-12-06
+    // 00:04 一轮误发 15 条）或「时段已经开始」的空位，不发「已被预约」、不计 removed
+    // 统计、不触发联动同步；基线推进与持续推送注销仍按 removed 全量处理。
+    const scanOffsetDays = Number(config.getEffective('SCAN_START_OFFSET', name)) > 0
+      ? Number(config.getEffective('SCAN_START_OFFSET', name)) : 0
+    const windowStartKey = scanOffsetDays > 0 ? jstDateKey(Date.now() + scanOffsetDays * 86400000) : null
+    const isAgedOut = (r) => {
+      if (windowStartKey && r.date && r.date < windowStartKey) return true
+      const startH = parseInt(String(r.time || '').split('-')[0], 10)
+      if (Number.isFinite(startH) && r.date) {
+        const startTs = Date.parse(`${r.date}T${String(startH).padStart(2, '0')}:00:00+09:00`)
+        if (Number.isFinite(startTs) && startTs <= Date.now()) return true
+      }
+      return false
+    }
+    const agedOut = removed.filter(isAgedOut)
+    const realRemoved = removed.filter(r => !isAgedOut(r))
+    if (agedOut.length > 0) {
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${agedOut.length} 个（滑出窗口/已开始，不发减少通知）`)
+    }
+
     core.recordStats('added', added)
-    core.recordStats('removed', removed)
+    core.recordStats('removed', realRemoved)
 
     // 扫描联动同步（PR #56）：江户川有空位消失 → 联动触发一次官网同步
-    maybeTriggerLinkedSync(name, removed.length)
+    maybeTriggerLinkedSync(name, realRemoved.length)
 
     if (added.length === 0 && removed.length === 0) {
       if (forcePush && !silent) {
@@ -2855,9 +2877,8 @@ async function scanPlatform(name, options = {}) {
 
     // 空位消失即注销持续推送（静默模式只注销登记、不发减少通知）
     for (const r of removed) removePersistentPushByUid(r.uid)
-    if (removed.length > 0 && !silent && config.getEffective('NOTIFY_REMOVED', name) !== false) {
-      // console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送减少通知 ${removed.length}`)
-      await sendRemovedTelegram(removed, { weekendOnly })
+    if (realRemoved.length > 0 && !silent && config.getEffective('NOTIFY_REMOVED', name) !== false) {
+      await sendRemovedTelegram(realRemoved, { weekendOnly })
     }
   } catch (e) {
     console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 扫描失败:`, e.message)
