@@ -653,7 +653,7 @@ async function checkPersistentPush() {
     try {
       await sendBookButtons(
         botInstance, chatId, sortWeekendOrHolidayFirst(slots),
-        '🔔 空位还在 · 点击直接预约（持续推送中，点 🔔 可取消）'
+        ''
       )
       await maybeSendPushToggle(botInstance, chatId, slots)
       // PR #58：发送侧补日志打点——重推发了完全不落日志时无从回溯/证实
@@ -1112,7 +1112,10 @@ async function sendBookButtons(bot, chatId, slots, header) {
         isPersistentPushEnabled(config.getEffective('PERSISTENT_PUSH_ENABLED', d.platform))
       rows.push([{ text: enabled ? '🔔' : '🔕', callback_data: `bell_${slotToken(d.ucode)}` }])
     }
-    const h = i === 0 ? header : `${header}\n（第 ${i / MAX_INLINE_BUTTONS + 1} 页）`
+    // header 为空 = 无文字行（用户 2026-12-05 定）：Telegram 文本不可为空，用零宽空格占位，
+    // 推送里只剩按钮（按钮自带场地/日期/时间），分页后缀同样不加
+    const headText = header && String(header).trim() ? String(header) : null
+    const h = !headText ? '\u200B' : (i === 0 ? headText : `${headText}\n（第 ${i / MAX_INLINE_BUTTONS + 1} 页）`)
     await bot.sendMessage(chatId, h, { reply_markup: { inline_keyboard: rows } })
   }
 }
@@ -2058,7 +2061,7 @@ function placeSummaryLine(place, slots, platformConfig) {
 // 调用方（手动扫描的状态消息收尾）以此判「有结果」，不再按过滤前数量误判
 // （放号窗口内只有平日时段时实际零推送，旧口径会误报 results 删掉状态消息）。
 // 其余调用方忽略返回值，行为不变。
-async function sendTelegram(data, version, title = '🆕 可预约（点击直接预约）', options = {}) {
+async function sendTelegram(data, version, title = '', options = {}) {
   const { weekendOnly = false } = options
   const grouped = groupSlotsByPlatform(data)
   let sentCount = 0
@@ -2085,10 +2088,8 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
     const places = [...byPlace.keys()]
 
     // 单场地且空位少 → 直接全部 book 按钮（周末在前，保持一键预约）
-    // title 为空（新增通知，用户 2026-12-05 定去掉提示行）→ 用场地行作标题
     if (places.length === 1 && list.length <= MAX_INLINE_BUTTONS) {
-      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(list),
-        title || `${placeEmoji(places[0])} ${placeShort(places[0])}（${list.length} 个）`)
+      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(list), title)
       sentCount += list.length
       continue
     }
@@ -2097,26 +2098,12 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
     //   空位少（≤ MAX_INLINE_BUTTONS）→ 直接铺 book 按钮；空位多 → "查看空位"按钮（点击只显示本次推送的 slot）
     const firstPlace = places[0]
     const firstSlots = sortWeekendOrHolidayFirst(byPlace.get(firstPlace))
-    await sendBookButtons(
-      botInstance,
-      chatId,
-      firstSlots,
-      title
-        ? `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(firstPlace)} ${placeShort(firstPlace)}（${byPlace.get(firstPlace).length} 个）`
-        : `${placeEmoji(firstPlace)} ${placeShort(firstPlace)}（${byPlace.get(firstPlace).length} 个）`
-    )
+    await sendBookButtons(botInstance, chatId, firstSlots, title)
 
     const rest = places.slice(1)
     for (const p of rest.filter(p => byPlace.get(p).length <= MAX_INLINE_BUTTONS)) {
       const pSlots = byPlace.get(p)
-      await sendBookButtons(
-        botInstance,
-        chatId,
-        sortWeekendOrHolidayFirst(pSlots),
-        title
-          ? `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(p)} ${placeShort(p)}（${pSlots.length} 个）`
-          : `${placeEmoji(p)} ${placeShort(p)}（${pSlots.length} 个）`
-      )
+      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(pSlots), title)
     }
 
     const collapsed = rest.filter(p => byPlace.get(p).length > MAX_INLINE_BUTTONS)
