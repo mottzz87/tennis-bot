@@ -111,6 +111,7 @@ async function doBook(bot, chatId, ucode, progressMsgId) {
 
 const MONITOR_HOST = process.env.MONITOR_HOST || 'http://localhost:3000'
 const BOOKING_HOST = process.env.BOOKING_HOST || 'http://localhost:4000'
+const TB_HOST = process.env.TB_API_URL || 'http://osg22.3188888.xyz:6510'
 
 // 收集所有 Bot Token：BOT_TOKEN + 所有 <PLATFORM>_BOT_TOKEN，去重
 function collectBotTokens() {
@@ -225,6 +226,10 @@ function monitorApi(method, path, body) {
 
 function bookingApi(method, path, body) {
   return httpRequest(BOOKING_HOST, method, path, body)
+}
+
+function tbApi(method, path, body) {
+  return httpRequest(TB_HOST, method, path, body)
 }
 
 // 平台配置缓存
@@ -882,6 +887,39 @@ async function quickSchedule(bot, chatId) {
   }
 }
 
+// TennisBear 符合活动列表（数据来自预订机上的 tb-service 接口，静默扫描、点开才看）
+// 展示口径（用户定）：只给日期、时间、场地、金额、主催，纯文本不加图标装饰
+async function quickTbMatches(bot, chatId) {
+  try {
+    const [st, res] = await Promise.all([
+      tbApi('GET', '/api/tb/status'),
+      tbApi('GET', '/api/tb/matches')
+    ])
+    const matches = res.data?.matches || []
+    const info = st.data || {}
+    const hh = (x) => `${String(x.getHours()).padStart(2, '0')}:${String(x.getMinutes()).padStart(2, '0')}`
+    const asOf = info.lastRunAt ? new Date(info.lastRunAt) : null
+    const asOfTxt = asOf ? `${asOf.getMonth() + 1}/${asOf.getDate()} ${hh(asOf)}` : '—'
+    const foot = `上次扫描 ${asOfTxt}，每 ${info.intervalMinutes || 60} 分钟一轮`
+    if (matches.length === 0) {
+      await bot.sendMessage(chatId, `TennisBear 符合活动\n当前没有符合条件的活动\n${foot}`)
+      return
+    }
+    const lines = matches.slice(0, 12).map(m => {
+      const d = new Date(m.start)
+      const e = new Date(m.end)
+      const wd = '日月火水木金土'[d.getDay()]
+      return `${d.getMonth() + 1}/${d.getDate()}(${wd}) ${hh(d)}-${hh(e)}\n${m.place}\n${m.price}円${m.hours !== 2 ? `（${m.hours}h）` : ''}\n主催：${m.organizer || '—'}\n${m.url}`
+    })
+    const more = matches.length > 12 ? `\n…还有 ${matches.length - 12} 场` : ''
+    await bot.sendMessage(chatId,
+      `TennisBear 符合活动（共 ${matches.length} 场）\n\n${lines.join('\n\n')}${more}\n\n${foot}`,
+      { disable_web_page_preview: true })
+  } catch (e) {
+    await bot.sendMessage(chatId, `获取 TennisBear 活动失败: ${e.message}`)
+  }
+}
+
 // epoch ms → JST HH:MM（候选池截至时间文案用）
 function fmtAsOfHHMM(ts) {
   if (!ts) return ''
@@ -995,6 +1033,7 @@ function registerHandlers(bot) {
     { command: 'schedule', description: '📅 预约日程' },
     { command: 'h3', description: '⏱️ 连续 ≥3h 空位' },
     { command: 'h4', description: '⏱️ 连续 ≥4h 空位' },
+    { command: 'tbear', description: '🎾 TennisBear 符合活动' },
     { command: 'panel', description: '🎛️ 控制面板' },
     { command: 'config', description: '⚙️ 查看配置' },
     { command: 'log', description: '📋 查看日志' },
@@ -1023,6 +1062,9 @@ function registerHandlers(bot) {
       [
         { text: '⏱️ 连续≥3h', callback_data: 'quick_min3' },
         { text: '⏱️ 连续≥4h', callback_data: 'quick_min4' }
+      ],
+      [
+        { text: '🎾 活动列表', callback_data: 'quick_tbear' }
       ]
     ]
   })
@@ -1034,7 +1076,8 @@ function registerHandlers(bot) {
       [{ text: '📅 预约日程' }, { text: '📚 预约记录' }],
       [{ text: '🎯 次月抢场' }, { text: '📋 指定名单' }],
       [{ text: '⏸️ 暂停监控' }, { text: '▶️ 恢复监控' }],
-      [{ text: '⏱️ 连续≥3h' }, { text: '⏱️ 连续≥4h' }]
+      [{ text: '⏱️ 连续≥3h' }, { text: '⏱️ 连续≥4h' }],
+      [{ text: '🎾 活动列表' }]
     ],
     resize_keyboard: true
   })
@@ -1067,9 +1110,10 @@ function registerHandlers(bot) {
     '⏸️ 暂停监控': quickPause,
     '▶️ 恢复监控': quickResume,
     '⏱️ 连续≥3h': (bot, chatId) => showMinPlacePicker(bot, chatId, 3),
-    '⏱️ 连续≥4h': (bot, chatId) => showMinPlacePicker(bot, chatId, 4)
+    '⏱️ 连续≥4h': (bot, chatId) => showMinPlacePicker(bot, chatId, 4),
+    '🎾 活动列表': quickTbMatches
   }
-  bot.onText(/^(📊 系统状态|📈 抢场统计|📅 预约日程|📚 预约记录|🎯 次月抢场|📋 指定名单|⏸️ 暂停监控|▶️ 恢复监控|⏱️ 连续≥3h|⏱️ 连续≥4h)$/, async (msg) => {
+  bot.onText(/^(📊 系统状态|📈 抢场统计|📅 预约日程|📚 预约记录|🎯 次月抢场|📋 指定名单|⏸️ 暂停监控|▶️ 恢复监控|⏱️ 连续≥3h|⏱️ 连续≥4h|🎾 活动列表)$/, async (msg) => {
     if (!isAdmin(msg)) return
     await trayActions[msg.text]?.(bot, msg.chat.id)
   })
@@ -1106,6 +1150,11 @@ function registerHandlers(bot) {
 
   // 放号指定抢单（PR #34）：/pool 即时查看已存候选池（带 🎯 指定按钮，PR #40）；/targets 查看当前指定名单
   // 与控制面板「🎯 次月抢场」/「📋 指定名单」共用同一函数（PR #35）
+  bot.onText(/\/tbear/, async (msg) => {
+    if (!isAdmin(msg)) return
+    await quickTbMatches(bot, msg.chat.id)
+  })
+
   bot.onText(/\/pool/, async (msg) => {
     if (!isAdmin(msg)) return
     await quickReleasePool(bot, msg.chat.id)
@@ -1515,6 +1564,12 @@ function registerHandlers(bot) {
     if (data === 'quick_schedule') {
       await bot.answerCallbackQuery(query.id, { text: '📅 …' })
       await quickSchedule(bot, chatId)
+      return
+    }
+
+    if (data === 'quick_tbear') {
+      await bot.answerCallbackQuery(query.id, { text: '🎾 加载中' })
+      await quickTbMatches(bot, chatId)
       return
     }
 
