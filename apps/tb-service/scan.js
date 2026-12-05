@@ -104,6 +104,46 @@ if (/男女|男子も|ミックス|MIX|男性も|男性歓迎/.test(t)) return f
 return true
 }
 
+// 展示用关键词提取（用户定：不要完整题目，只摘关键信息）：按固定顺序扫标题，命中即收，最多 4 个
+const KEYWORD_RULES = [
+[/シングルス|シングル/, 'シングルス'],
+[/ダブルス|ダブ/, 'ダブルス'],
+[/ミックス|MIX/i, 'ミックス'],
+[/ストローク/, 'ストローク'],
+[/ラリー/, 'ラリー'],
+[/ボレー/, 'ボレー'],
+[/サーブ/, 'サーブ'],
+[/リターン/, 'リターン'],
+[/基礎/, '基礎練'],
+[/実戦/, '実戦'],
+[/試合|ゲーム/, '試合'],
+[/乱打/, '乱打'],
+[/練習/, '練習']
+]
+function extractKeywords(title) {
+const t = String(title || '')
+const out = []
+for (const [re, label] of KEYWORD_RULES) {
+if (re.test(t) && !out.includes(label)) out.push(label)
+if (out.length >= 4) break
+}
+return out
+}
+
+// 场地类型（コートサーフェス）提取：标题与活动正文里写了才有
+const SURFACE_RULES = [
+[/オムニ/, 'オムニ'],
+[/ハード/, 'ハード'],
+[/クレー/, 'クレー'],
+[/カーペット/, 'カーペット'],
+[/人工芝/, '人工芝']
+]
+function extractSurface(text) {
+const t = String(text || '')
+for (const [re, label] of SURFACE_RULES) if (re.test(t)) return label
+return ''
+}
+
 function playType(title) {
 const t = String(title || '')
 const doubles = /ダブルス|ダブ|Ｗ|W練習|男ダブ|女ダブ|ミックス/.test(t)
@@ -207,6 +247,8 @@ if (per2h > cap) { stats.overCap++; continue}
 matches.push({
 id: ev.id,
 title: ev.eventTitle,
+keywords: extractKeywords(ev.eventTitle),
+surface: extractSurface(`${ev.eventTitle}\n${ev.eventContents || ''}`),
 organizer: ev.organizer?.name || e.organizer?.name || '',
 place: ev.place?.name || e.place?.name || '',
 start: ev.startDateTime,
