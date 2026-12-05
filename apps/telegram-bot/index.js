@@ -912,7 +912,82 @@ function fmtTbTime(d, e) {
   return `${p(d)}-${p(e)}`
 }
 
-// 一场一条消息：题目+主催是文本，它的按钮紧贴在下面（链接按钮直达活动页，无二次确认）
+// ===== 活动合成图（方案 B，用户 2026-12-05 定）：头像 + 一行文字在服务器画成横幅图再发 =====
+// 依赖服务器上的 ImageMagick（magick/convert）与随仓库发布的日语子集字体 assets/noto-jp-subset.ttf；
+// 不可用或失败一律回退文字版（小预览）。成品按 (头像|文字) 缓存，重复点列表不重画。
+const TB_FONT = require('path').join(__dirname, 'assets', 'noto-jp-subset.ttf')
+const tbStripCache = new Map()
+let tbMagickBin = undefined // undefined=未探测 null=不可用
+let tbFontPathCache = null
+
+// 字体随仓库以 base64 文本发布（二进制过不了发布通道），首次渲染时解码到临时目录
+function tbFontPath() {
+  if (tbFontPathCache) return tbFontPathCache
+  const fs = require('fs'); const os = require('os'); const path = require('path')
+  try {
+    if (fs.existsSync(TB_FONT)) { tbFontPathCache = TB_FONT; return tbFontPathCache }
+    const b64 = TB_FONT + '.b64'
+    const out = path.join(os.tmpdir(), 'noto-jp-subset.ttf')
+    if (!fs.existsSync(out) && fs.existsSync(b64)) {
+      fs.writeFileSync(out, Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64'))
+    }
+    if (fs.existsSync(out)) { tbFontPathCache = out; return tbFontPathCache }
+  } catch {}
+  return TB_FONT
+}
+
+async function tbFindMagick() {
+  if (tbMagickBin !== undefined) return tbMagickBin
+  const { execFile } = require('child_process')
+  for (const bin of ['magick', 'convert']) {
+    const ok = await new Promise(r => execFile(bin, ['-version'], { timeout: 5000 }, e => r(!e)))
+    if (ok) { tbMagickBin = bin; return bin }
+  }
+  tbMagickBin = null
+  return null
+}
+
+async function tbRenderStrip(m, head) {
+  try {
+    const bin = await tbFindMagick()
+    if (!bin || !m.organizerImage) return null
+    const key = `${m.organizerImage}|${head}`
+    const hit = tbStripCache.get(key)
+    if (hit) return hit
+    const fs = require('fs'); const os = require('os'); const path = require('path')
+    const { execFile } = require('child_process')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbstrip-'))
+    try {
+      const res = await fetch(m.organizerImage, { signal: AbortSignal.timeout(10000) })
+      if (!res.ok) return null
+      const av = path.join(dir, 'av.img')
+      fs.writeFileSync(av, Buffer.from(await res.arrayBuffer()))
+      // 字号自适应：全角按 1.0、半角按 0.55 估宽，过长自动缩小（画布宽 720，文字区约 596）
+      const units = [...head].reduce((s, ch) => s + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
+      const size = Math.max(19, Math.min(30, Math.floor(596 / Math.max(units, 1))))
+      const out = path.join(dir, 'strip.png')
+      const args = [
+        '-size', '720x104', 'xc:#FFFFFF',
+        '(', av, '-resize', '84x84^', '-gravity', 'center', '-extent', '84x84',
+          '(', '-size', '84x84', 'xc:black', '-fill', 'white', '-draw', 'circle 42,42 42,3', ')',
+          '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
+        '-gravity', 'west', '-geometry', '+12+10', '-composite',
+        '-font', tbFontPath(), '-pointsize', String(size), '-fill', '#26221F',
+        '-gravity', 'west', '-annotate', '+110+0', head,
+        out
+      ]
+      await new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
+      const buf = fs.readFileSync(out)
+      if (tbStripCache.size > 200) tbStripCache.clear()
+      tbStripCache.set(key, buf)
+      return buf
+    } finally {
+      try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+    }
+  } catch { return null }
+}
+
+// 一场一条消息：合成图横幅（头像+第一行）+ caption 文本链接直达活动页；合成不可用时回退纯文字行
 async function sendTbList(bot, chatId, matches, foot) {
   if (matches.length === 0) {
     await bot.sendMessage(chatId, `TennisBear 符合活动\n当前没有符合条件的活动\n${foot}`)
@@ -927,17 +1002,20 @@ async function sendTbList(bot, chatId, matches, foot) {
     const wd = '日月火水木金土'[d.getDay()]
     const btn = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}）${fmtTbTime(d, e)}・${m.seats}・${m.hours}h・${m.price}円`
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
-    // 头像（用户定）：不发大图——用 Telegram 小尺寸链接预览把主催头像以图标大小贴在文字上方；
-    // link_preview_options 需自行 JSON 序列化（库只自动处理 reply_markup 等几个字段）
+    // 跳转（用户 2026-12-05 定）：不用 URL 按钮——按钮链接在 Telegram 会弹二次确认；
+    // 链接放正文/caption 里作可见文本链接则直达。正文 = 按钮原信息行 + 链接行。
     const head = [m.organizer, (m.keywords || []).join('・'), m.surface].filter(Boolean).join('｜') || m.title
-    const markup = { inline_keyboard: [[{ text: btn, url: m.url }]] }
-    const opts = { reply_markup: markup }
-    if (m.organizerImage) {
-      opts.link_preview_options = JSON.stringify({ url: m.organizerImage, prefer_small_media: true, show_above_text: true })
-    } else {
-      opts.disable_web_page_preview = true
+    let sent = false
+    const strip = await tbRenderStrip(m, head)
+    if (strip) {
+      try {
+        await bot.sendPhoto(chatId, strip, { caption: `${btn}\n${m.url}` })
+        sent = true
+      } catch { sent = false }
     }
-    await bot.sendMessage(chatId, head, opts)
+    if (!sent) {
+      await bot.sendMessage(chatId, `${head}\n${btn}\n${m.url}`, { disable_web_page_preview: true })
+    }
     await new Promise(r => setTimeout(r, 150))
   }
 }
