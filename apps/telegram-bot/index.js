@@ -1000,8 +1000,11 @@ async function tbRenderCard(m, head, infoMain, infoTail) {
         const tail = await tbTextLayer(bin, font, infoTail, sizeTail, '#1F1B16', dir, 'x', sw)
         return { main, tail }
       }
+      // 拼行接缝补偿：整行渲染时「・」与后面的数字之间有约 0.38×字号的自然字距（全角点的右侧边距），
+      // 分层按墨迹边缘拼接会把它吃掉（实测 26 号字约 10px），必须加回，否则点和数字挤在一起
+      const jGap = () => Math.round(sizeC * 0.38)
       let { main, tail } = await renderRow()
-      while (main.w + tail.w > BUDGET && sizeC > 15) { sizeC -= 1; sizeTail -= 1; ({ main, tail } = await renderRow()) }
+      while (main.w + jGap() + tail.w > BUDGET && sizeC > 15) { sizeC -= 1; sizeTail -= 1; ({ main, tail } = await renderRow()) }
       let sizeT = Math.max(19, Math.min(32, Math.floor(BUDGET / Math.max(unitsOf(head), 1)), sizeC - 2))
       let title = await tbTextLayer(bin, font, head, sizeT, '#6E6A63', dir, 't')
       while (title.w > BUDGET && sizeT > 15) { sizeT -= 2; title = await tbTextLayer(bin, font, head, sizeT, '#6E6A63', dir, 't') }
@@ -1021,7 +1024,7 @@ async function tbRenderCard(m, head, infoMain, infoTail) {
         '-gravity', 'northwest', '-geometry', `+16+${avTop}`, '-composite',
         title.file, '-gravity', 'northwest', '-geometry', `+110+${avTop}`, '-composite',
         main.file, '-gravity', 'northwest', '-geometry', `+110+${rowTop}`, '-composite',
-        tail.file, '-gravity', 'northwest', '-geometry', `+${110 + main.w}+${rowTop + (main.above - tail.above)}`, '-composite',
+        tail.file, '-gravity', 'northwest', '-geometry', `+${110 + main.w + jGap()}+${rowTop + (main.above - tail.above)}`, '-composite',
         out
       ]
       await run(args)
