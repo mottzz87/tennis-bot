@@ -976,9 +976,10 @@ async function tbRenderCard(m, head, info) {
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
         '-gravity', 'northwest', '-geometry', '+20+36', '-composite',
         '-font', tbFontPath(), '-pointsize', String(sizeT), '-fill', '#26221F',
-        '-gravity', 'northwest', '-annotate', '+124+64', head,
+        // 两行文字整体与头像上下居中（用户定）：文字块中心 = 头像中心 = 画布中心 76，基线 55/113
+        '-gravity', 'northwest', '-annotate', '+124+55', head,
         '-pointsize', String(sizeC), '-fill', '#1F1B16',
-        '-annotate', '+124+122', info,
+        '-annotate', '+124+113', info,
         out
       ]
       await new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
