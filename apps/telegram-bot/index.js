@@ -947,6 +947,21 @@ async function tbFindMagick() {
   return null
 }
 
+// 文字层：单独渲染后 -trim 到墨迹边界，返回墨迹的真实宽高——定位一律按墨迹算，
+// 不再靠 annotate 基线偏移猜位置（服务器 IM 版本/字体度量差异曾让整块文字下沉，用户三度指出）
+async function tbTextLayer(bin, font, text, size, fill, dir, tag) {
+  const fs = require('fs'); const path = require('path')
+  const { execFile } = require('child_process')
+  const run = (args) => new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
+  const raw = path.join(dir, `${tag}-raw.png`)
+  const out = path.join(dir, `${tag}.png`)
+  await run(['-size', '1100x160', 'xc:none', '-font', font, '-pointsize', String(size), '-fill', fill,
+    '-gravity', 'northwest', '-annotate', '+4+110', text, raw])
+  await run([raw, '-trim', '+repage', out])
+  const buf = fs.readFileSync(out)
+  return { file: out, w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) }
+}
+
 async function tbRenderCard(m, head, info) {
   try {
     const bin = await tbFindMagick()
@@ -956,40 +971,42 @@ async function tbRenderCard(m, head, info) {
     if (hit) return hit
     const fs = require('fs'); const os = require('os'); const path = require('path')
     const { execFile } = require('child_process')
+    const run = (args) => new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbcard-'))
     try {
       const res = await fetch(m.organizerImage, { signal: AbortSignal.timeout(10000) })
       if (!res.ok) return null
       const av = path.join(dir, 'av.img')
       fs.writeFileSync(av, Buffer.from(await res.arrayBuffer()))
-      // 列表行结构（用户参照微信服务通知，实测其比例定稿）：左圆角方头像，右列两行文字块
-      // 相对头像上下居中（参照图实测上下留白对称）、行距紧（基线距 1.16*标题字号）、
-      // 标题深色大字 + 内容灰色小字（0.7*标题字号，单行不换行）；背景透明（xc:none）。
-      // 字号自适应：全角 1.0、半角 0.55 估宽，过长缩小（右列宽约 594）
+      // 列表行结构（用户定稿）：左圆角方头像，右列两行；第一行墨迹顶边与头像上沿对准（用户明示）。
+      // 主次：第一行中灰稍小，第二行深色稍大（用户定）。背景透明（xc:none）。
+      // 字号先按估宽给，再按墨迹实测宽收敛（右列预算 594）
+      const font = tbFontPath()
+      const BUDGET = 594
       const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
-      // 主次反转（用户定）：第一行稍灰退后，第二行深色做主信息且字号比第一行稍大一点点；
-      // 内容行更长，同宽下要它更大就得让标题行让位：先定内容字号，标题字号压到其 -2
-      const sizeC = Math.max(20, Math.min(30, Math.floor(594 / Math.max(unitsOf(info), 1))))
-      const sizeT = Math.max(19, Math.min(32, Math.floor(594 / Math.max(unitsOf(head), 1)), sizeC - 2))
-      const gapC = Math.round(1.15 * sizeC)
-      const blockH = 0.72 * sizeT + gapC + 0.25 * sizeC
-      const baseT = Math.round(16 + (76 - blockH) / 2 + 0.72 * sizeT)
-      const baseC = baseT + gapC
+      let sizeC = Math.max(20, Math.min(30, Math.floor(BUDGET / Math.max(unitsOf(info), 1))))
+      let sizeT = Math.max(19, Math.min(32, Math.floor(BUDGET / Math.max(unitsOf(head), 1)), sizeC - 2))
+      let title = await tbTextLayer(bin, font, head, sizeT, '#6E6A63', dir, 't')
+      while (title.w > BUDGET && sizeT > 15) { sizeT -= 2; title = await tbTextLayer(bin, font, head, sizeT, '#6E6A63', dir, 't') }
+      let sub = await tbTextLayer(bin, font, info, sizeC, '#1F1B16', dir, 's')
+      while (sub.w > BUDGET && sizeC > 15) { sizeC -= 2; sub = await tbTextLayer(bin, font, info, sizeC, '#1F1B16', dir, 's') }
+      const gap = Math.round(sizeT * 0.55)
+      const blockH = title.h + gap + sub.h
+      const avTop = blockH <= 76 ? 16 : Math.round((blockH - 76) / 2) + 16
+      const H = avTop + Math.max(76, blockH) + 16
       const out = path.join(dir, 'card.png')
       const args = [
-        '-size', '720x108', 'xc:none',
+        '-size', `720x${H}`, 'xc:none',
         '(', av, '-resize', '76x76^', '-gravity', 'center', '-extent', '76x76',
           '(', '-size', '76x76', 'xc:black', '-fill', 'white', '-draw', 'roundrectangle 0,0 75,75 16,16', ')',
           '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
-        '-gravity', 'northwest', '-geometry', '+16+16', '-composite',
-        '-font', tbFontPath(), '-pointsize', String(sizeT), '-fill', '#6E6A63',
-        '-gravity', 'northwest', '-annotate', `+110+${baseT}`, head,
-        '-pointsize', String(sizeC), '-fill', '#1F1B16',
-        '-annotate', `+110+${baseC}`, info,
+        '-gravity', 'northwest', '-geometry', `+16+${avTop}`, '-composite',
+        title.file, '-gravity', 'northwest', '-geometry', `+110+${avTop}`, '-composite',
+        sub.file, '-gravity', 'northwest', '-geometry', `+110+${avTop + title.h + gap}`, '-composite',
         out
       ]
-      await new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
+      await run(args)
       const buf = fs.readFileSync(out)
       if (tbStripCache.size > 200) tbStripCache.clear()
       tbStripCache.set(key, buf)
