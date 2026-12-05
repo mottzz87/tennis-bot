@@ -912,7 +912,7 @@ function fmtTbTime(d, e) {
   return `${p(d)}-${p(e)}`
 }
 
-// ===== 活动合成图（方案 B，用户 2026-12-05 定）：头像 + 一行文字在服务器画成横幅图再发 =====
+// ===== 活动整卡图（方案 B，用户 2026-12-05 定）：头像 + 第一行 + 信息行在服务器画成整卡图再发 =====
 // 依赖服务器上的 ImageMagick（magick/convert）与随仓库发布的日语子集字体 assets/noto-jp-subset.ttf；
 // 不可用或失败一律回退文字版（小预览）。成品按 (头像|文字) 缓存，重复点列表不重画。
 const TB_FONT = require('path').join(__dirname, 'assets', 'noto-jp-subset.ttf')
@@ -947,34 +947,37 @@ async function tbFindMagick() {
   return null
 }
 
-async function tbRenderStrip(m, head) {
+async function tbRenderCard(m, head, info) {
   try {
     const bin = await tbFindMagick()
     if (!bin || !m.organizerImage) return null
-    const key = `${m.organizerImage}|${head}`
+    const key = `${m.organizerImage}|${head}|${info}`
     const hit = tbStripCache.get(key)
     if (hit) return hit
     const fs = require('fs'); const os = require('os'); const path = require('path')
     const { execFile } = require('child_process')
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbstrip-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbcard-'))
     try {
       const res = await fetch(m.organizerImage, { signal: AbortSignal.timeout(10000) })
       if (!res.ok) return null
       const av = path.join(dir, 'av.img')
       fs.writeFileSync(av, Buffer.from(await res.arrayBuffer()))
-      // 字号自适应：全角按 1.0、半角按 0.55 估宽，过长自动缩小（画布宽 720，文字区约 596）
-      const units = [...head].reduce((s, ch) => s + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
-      const size = Math.max(19, Math.min(30, Math.floor(596 / Math.max(units, 1))))
-      const out = path.join(dir, 'strip.png')
+      // 字号自适应：全角按 1.0、半角按 0.55 估宽，过长自动缩小（整卡版 720x236，本地实测版式）
+      const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
+      const size1 = Math.max(20, Math.min(30, Math.floor(530 / Math.max(unitsOf(head), 1))))
+      const size2 = Math.max(21, Math.min(33, Math.floor(664 / Math.max(unitsOf(info), 1))))
+      const out = path.join(dir, 'card.png')
       const args = [
-        '-size', '720x104', 'xc:#FFFFFF',
-        '(', av, '-resize', '84x84^', '-gravity', 'center', '-extent', '84x84',
-          '(', '-size', '84x84', 'xc:black', '-fill', 'white', '-draw', 'circle 42,42 42,3', ')',
+        '-size', '720x236', 'xc:#FFFFFF',
+        '(', av, '-resize', '112x112^', '-gravity', 'center', '-extent', '112x112',
+          '(', '-size', '112x112', 'xc:black', '-fill', 'white', '-draw', 'circle 56,56 56,4', ')',
           '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
-        '-gravity', 'west', '-geometry', '+12+10', '-composite',
-        '-font', tbFontPath(), '-pointsize', String(size), '-fill', '#26221F',
-        '-gravity', 'west', '-annotate', '+110+0', head,
+        '-gravity', 'northwest', '-geometry', '+28+26', '-composite',
+        '-font', tbFontPath(), '-pointsize', String(size1), '-fill', '#26221F',
+        '-gravity', 'northwest', '-annotate', '+166+88', head,
+        '-pointsize', String(size2), '-fill', '#1F1B16',
+        '-annotate', '+28+192', info,
         out
       ]
       await new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
@@ -1003,14 +1006,18 @@ async function sendTbList(bot, chatId, matches, foot) {
     const wd = '日月火水木金土'[d.getDay()]
     const btn = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}）${fmtTbTime(d, e)}・${m.seats}・${m.hours}h・${m.price}円`
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
-    // 跳转（用户 2026-12-05 定）：不用 URL 按钮——按钮链接在 Telegram 会弹二次确认；
-    // 链接放正文/caption 里作可见文本链接则直达。正文 = 按钮原信息行 + 链接行。
+    // 整卡版（用户 2026-12-05 定）：头像+第一行+信息行全画进卡图；caption 只放信息行且整行做成
+    // text_link 直达活动页（点文字行跳转、无弹框、不露原始 URL）。图片本身点击只能开看图器，
+    // Telegram 不给 bot 挂跳转——这是平台限制。合成不可用时回退纯文字三行（链接行兜底）。
     const head = [m.organizer, (m.keywords || []).join('・'), m.surface].filter(Boolean).join('｜') || m.title
     let sent = false
-    const strip = await tbRenderStrip(m, head)
-    if (strip) {
+    const card = await tbRenderCard(m, head, btn)
+    if (card) {
       try {
-        await bot.sendPhoto(chatId, strip, { caption: `${btn}\n${m.url}` })
+        await bot.sendPhoto(chatId, card, {
+          caption: btn,
+          caption_entities: [{ type: 'text_link', offset: 0, length: btn.length, url: m.url }]
+        })
         sent = true
       } catch { sent = false }
     }
