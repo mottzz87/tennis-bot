@@ -3,7 +3,7 @@
  * （曾计划放预订机，但新开 6510 端口云端未放行；已预约数据由 scan.js 经
  *   booking-service 日程接口获取，本机文件存在时优先读文件。）
  *
- * 静默扫描：每小时扫一轮（间隔可调），只保存当前符合活动，不主动推送；
+ * 静默扫描：每 30 分钟扫一轮（间隔可调），只保存当前符合活动，不主动推送；
  * 用户在 Telegram 控制面板点「🎾 活动列表」时，telegram-bot 调本服务接口取列表。
  *
  * 接口（端口 6510，TB_PORT 可覆盖）：
@@ -31,7 +31,7 @@ function loadConfig() {
     const c = JSON.parse(fs.readFileSync(CONFIG, 'utf8'))
     if (c.intervalMinutes >= 5 && c.intervalMinutes <= 240) return c
   } catch { /* 默认 */ }
-  return { intervalMinutes: 60 }
+  return { intervalMinutes: 30 }
 }
 let config = loadConfig()
 function saveConfig() { fs.writeFileSync(CONFIG, JSON.stringify(config, null, 1)) }
