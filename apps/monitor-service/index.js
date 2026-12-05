@@ -2067,7 +2067,7 @@ function placeSummaryLine(place, slots, platformConfig) {
 // 调用方（手动扫描的状态消息收尾）以此判「有结果」，不再按过滤前数量误判
 // （放号窗口内只有平日时段时实际零推送，旧口径会误报 results 删掉状态消息）。
 // 其余调用方忽略返回值，行为不变。
-async function sendTelegram(data, version, title = '', options = {}) {
+async function sendTelegram(data, version, title = '🆕 可预约（点击直接预约）', options = {}) {
   const { weekendOnly = false } = options
   const grouped = groupSlotsByPlatform(data)
   let sentCount = 0
@@ -2104,12 +2104,16 @@ async function sendTelegram(data, version, title = '', options = {}) {
     //   空位少（≤ MAX_INLINE_BUTTONS）→ 直接铺 book 按钮；空位多 → "查看空位"按钮（点击只显示本次推送的 slot）
     const firstPlace = places[0]
     const firstSlots = sortWeekendOrHolidayFirst(byPlace.get(firstPlace))
-    await sendBookButtons(botInstance, chatId, firstSlots, title)
+    // 全量推送（title 非空）恢复原版「标题 + 场地行」；新增推送（title=''）不带提示行
+    const placeHeader = (place, n) => title
+      ? `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(place)} ${placeShort(place)}（${n} 个）`
+      : ''
+    await sendBookButtons(botInstance, chatId, firstSlots, placeHeader(firstPlace, byPlace.get(firstPlace).length))
 
     const rest = places.slice(1)
     for (const p of rest.filter(p => byPlace.get(p).length <= MAX_INLINE_BUTTONS)) {
       const pSlots = byPlace.get(p)
-      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(pSlots), title)
+      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(pSlots), placeHeader(p, pSlots.length))
     }
 
     const collapsed = rest.filter(p => byPlace.get(p).length > MAX_INLINE_BUTTONS)
