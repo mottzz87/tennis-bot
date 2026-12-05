@@ -13,8 +13,8 @@
 * - 状态：募集中、未满员、未中止、未过报名截止；排除レッスン/ピックルボール/体験
 * - 性别：排除女子限定类（标题含 女子/女性限定/女ダブ/レディース 且不含 男女/ミックス 等混合信号）
 * - 价格：详情页 priceOverview 按时长折算到 2 小时后比上限；
-* 白天（开始 <17:00）≤500 円、晚上（开始 ≥17:00）≤600 円；越便宜越靠前
-* - 时段：开始时间在 11:00–17:00 之间的排除（用户没空，2026-12-05 定）
+* 白天（开始 <17:00）≤500 円、晚上（开始 ≥17:00）≤700 円（2026-12-05 由 600 放宽）；越便宜越靠前
+* - 时段：平日开始时间在 11:00–17:00 之间的排除（用户没空）；周末与日本祝日全天都收（2026-12-05 定）
 * - 冲突：与 tennis-bot 已预约（data/bookedSlots.json，本机读取）时间重叠的排除；
 * 相接不算冲突（续场可以）。文件路径可用 TB_BOOKED_FILE 覆盖，缺失时告警并跳过此过滤
 * - 时间窗：从现在到「次月的 12 号」为止（用户 2026-12-05 定；--days=N 或 --until=YYYY-MM-DD 可覆盖）
@@ -44,7 +44,7 @@ const PLACES = [
 const LEVEL_MIN = 4
 const LEVEL_MAX = 6
 const DAY_CAP = 500
-const EVE_CAP = 600
+const EVE_CAP = 700
 const EVE_FROM_HOUR = 17
 const UA = { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15'}
 
@@ -113,12 +113,26 @@ if (singles &&!doubles) return '单打'
 return '双打' // 两者都提或都没提：多数为双打练习/比赛，默认按双打对待
 }
 
-function listFilter(e, now, until) {
+// 日本祝日表（'YYYY-MM-DD' 集合）：拉取失败则只按周六日判断，不阻断扫描
+async function loadHolidays() {
+try {
+const res = await fetch('https://holidays-jp.github.io/api/v1/date.json', { signal: AbortSignal.timeout(15000) })
+const j = await res.json()
+return new Set(Object.keys(j))
+} catch (e) {
+console.error(`[warn] 祝日表拉取失败（${e.message}），仅按周六日判断周末`)
+return new Set()
+}
+}
+
+function listFilter(e, now, until, holidays) {
 if (!e ||!e.startDatetimeString) return false
 const start = new Date(e.startDatetimeString)
 if (start < now || start > until) return false
 const sh = start.getHours()
-if (sh >= 11 && sh < 17) return false // 11:00–17:00 开始的没空
+const dow = start.getDay()
+const isOffDay = dow === 0 || dow === 6 || (holidays && holidays.has(e.startDatetimeString.slice(0, 10)))
+if (!isOffDay && sh >= 11 && sh < 17) return false // 平日 11:00–17:00 开始的没空；周末祝日全天
 if (e.isFull || e.callOff) return false
 if (e.wanted!== true) return false
 const tri = e.eventListTriangle?.text || ''
@@ -150,6 +164,7 @@ until = new Date(new Date(y, mo + 1, 12, 23, 59, 59).getTime())
 const days = Math.round((until - now) / 86400000)
 const stats = { listed: 0, passedList: 0, noPrice: 0, overCap: 0, conflict: 0 }
 const booked = await loadBookedIntervals(now)
+const holidays = await loadHolidays()
 const candidates = []
 for (const [code, name] of PLACES) {
 let nx
@@ -162,7 +177,7 @@ continue
 const list = nx.state?.feature?.place?.placeEventList?.PlaceEventList?.eventList || []
 stats.listed += list.length
 for (const e of list) {
-if (listFilter(e, now, until)) candidates.push(e)
+if (listFilter(e, now, until, holidays)) candidates.push(e)
 }
 }
 stats.passedList = candidates.length
