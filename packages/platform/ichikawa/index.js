@@ -6,13 +6,14 @@
  * - 获取空位
  * - 执行预约
  *
- * 扫描优先走纯 HTTP（http-scan.js），技术失败回退浏览器；预约仍走浏览器。
+ * 扫描与预约均优先走纯 HTTP（http-scan.js / http-book.js），技术失败回退浏览器。
  * 浏览器方法自行管理浏览器生命周期。
  */
 const { chromium } = require('playwright')
 const { createTrace, normalizeTimeRange, formatDateDisplayFromIso, setHumanPauseRange, captureFailureEvidence } = require('@tennis-bot/utils')
 const { parsePage } = require('./parser')
 const { fetchRawSlotsHttp } = require('./http-scan')
+const { bookViaHttp } = require('./http-book')
 const { clickSlot } = require('./booking')
 const {
   navigateToSports,
@@ -126,14 +127,28 @@ class IchikawaAdapter {
   }
 
   /**
-   * 执行预约
+   * 执行预约：优先纯 HTTP（http-book），技术失败回退浏览器实现。
    * @param {Object} slotData - 包含 _raw 原始数据的 slot 信息
    * @param {Object} platformConfig - 平台配置
    * @returns {Promise<{success: boolean, message: string}>}
    */
   async book(slotData, platformConfig) {
-    const trace = createTrace()
     setHumanPauseRange(platformConfig.HUMAN_DELAY_MIN, platformConfig.HUMAN_DELAY_MAX, platformConfig.HUMAN_INPUT_EXTRA_MS)
+    if (platformConfig.HTTP_BOOK !== false) {
+      try {
+        return await bookViaHttp(this._baseUrl, platformConfig, slotData)
+      } catch (e) {
+        console.log(`[ichikawa] HTTP 预约失败，回退浏览器预约: ${e.message}`)
+      }
+    }
+    return this._bookViaBrowser(slotData, platformConfig)
+  }
+
+  /**
+   * 浏览器版预约（原实现）
+   */
+  async _bookViaBrowser(slotData, platformConfig) {
+    const trace = createTrace()
     const browser = await chromium.launch({
       headless: true,
       args: ['--no-sandbox']

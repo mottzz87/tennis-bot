@@ -462,10 +462,11 @@ function getSkipCourtContains(platformConfig) {
 }
 
 /**
- * 纯 HTTP 扫描，返回与 parser.js parsePage 同形状的 raw 记录数组。
- * 任何技术性失败都抛错（由 adapter 回退浏览器扫描）。
+ * 走完「入口 → 选场 → 选期间 → 月历选日」到达时间页（扫描与预约共用）。
+ * 返回 { session, page, onTimePage }；月历页无 ○/△ 时 onTimePage=false
+ * 且 page 为月历页。任何技术性失败都抛错（由 adapter 回退浏览器）。
  */
-async function fetchRawSlotsHttp(baseUrl, platformConfig) {
+async function reachTimePage(baseUrl, platformConfig, log = () => {}) {
   const places = platformConfig.TARGET_PLACE || []
   const durMap = platformConfig.BOOK_DURATION_MAP
   const durationText = (durMap && durMap[platformConfig.BOOK_DURATION]) || '1ヶ月'
@@ -477,6 +478,7 @@ async function fetchRawSlotsHttp(baseUrl, platformConfig) {
   const startUrl = `${s.base}StartPage.aspx?Startpage=ModeSelect&LocaleString=${encodeURIComponent(new Date().toUTCString())}`
   let page = await s.get(startUrl)
   if (!page.html.includes('dlSSCategory')) throw new Error(`未到达 ModeSelect（${page.status} ${page.url} len=${page.html.length}）`)
+  log(`[节点] 入口链完成 → ModeSelect ${page.status} ${page.url}`)
 
   // 2) ModeSelect：点「スポーツ施設」提交按钮 → ShisetsuIchiran
   {
@@ -485,6 +487,7 @@ async function fetchRawSlotsHttp(baseUrl, platformConfig) {
     if (!btn) throw new Error('ModeSelect 找不到 スポーツ施設 按钮')
     page = await s.postForm(page, {}, { name: btn.name, value: btn.value })
     if (!page.html.includes('dgShisetsuList')) throw new Error(`未到达 ShisetsuIchiran（${page.status} ${page.url} len=${page.html.length}）`)
+    log(`[节点] 模式选择（スポーツ施設）→ ShisetsuIchiran ${page.status}`)
   }
 
   // 3) ShisetsuIchiran：目标场地的 h_ 隐藏字段置 True → Forward → NichijiSentaku
@@ -498,6 +501,7 @@ async function fetchRawSlotsHttp(baseUrl, platformConfig) {
     }
     page = await s.postForm(page, overrides, null)
     if (!page.html.includes('rbtnMonth')) throw new Error(`未到达 NichijiSentaku（${page.status} ${page.url} len=${page.html.length}）`)
+    log(`[节点] 选场完成 [${places.join(', ')}] → NichijiSentaku ${page.status}`)
   }
 
   // 4) NichijiSentaku：期间单选置位 → Forward → 月历页
@@ -508,11 +512,13 @@ async function fetchRawSlotsHttp(baseUrl, platformConfig) {
     for (const k of Object.values(DURATION_RBTN)) overrides[`h_rbtn${k}`] = k === key ? 'True' : 'False'
     page = await s.postForm(page, overrides, null)
     if (!page.html.includes('dgTable')) throw new Error(`未到达月历页 AkiJoukyou（${page.status} ${page.url} len=${page.html.length}）`)
+    log(`[节点] 期间选择 [${durationText}] → 月历页 ${page.status}`)
   }
 
   // 5) 月历页选日（客户端切换的等价字段改写）→ Forward → 时间页
   const selected = selectMonthlyMarks(parseHtml(page.html), platformConfig, skipCourtContains)
-  if (selected.length === 0) return []
+  log(`[节点] 月历选日: 选中 ${selected.length} 天 [${selected.map(c => c.linkId.split('_b').pop()).join(', ')}]`)
+  if (selected.length === 0) return { session: s, page, onTimePage: false }
   {
     const overrides = { __EVENTTARGET: 'ucPCFooter$btnForward', __EVENTARGUMENT: '', h_SelectedCnt: String(selected.length) }
     for (const c of selected) {
@@ -521,10 +527,25 @@ async function fetchRawSlotsHttp(baseUrl, platformConfig) {
     }
     page = await s.postForm(page, overrides, null)
     if (!page.html.includes('dgTable')) throw new Error(`未到达时间页 Jikantaibetsu（${page.status} ${page.url} len=${page.html.length}）`)
+    log(`[节点] 月历 Forward → 时间页 ${page.status} ${page.url.split('/').pop()}`)
   }
-
-  // 6) 解析时间页
-  return parseTimeGridHtml(page.html, skipCourtContains)
+  return { session: s, page, onTimePage: true }
 }
 
-module.exports = { fetchRawSlotsHttp }
+/**
+ * 纯 HTTP 扫描，返回与 parser.js parsePage 同形状的 raw 记录数组。
+ * 任何技术性失败都抛错（由 adapter 回退浏览器扫描）。
+ */
+async function fetchRawSlotsHttp(baseUrl, platformConfig) {
+  const { page, onTimePage } = await reachTimePage(baseUrl, platformConfig)
+  if (!onTimePage) return []
+  return parseTimeGridHtml(page.html, getSkipCourtContains(platformConfig))
+}
+
+module.exports = {
+  fetchRawSlotsHttp,
+  reachTimePage,
+  parseTimeGridHtml,
+  getSkipCourtContains,
+  _dom: { parseHtml, innerText, findAll, firstDesc, extractForm }
+}
