@@ -967,6 +967,9 @@ async function tbRenderCard(m, head, info) {
       const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
       const sizeT = Math.max(20, Math.min(32, Math.floor(576 / Math.max(unitsOf(head), 1))))
       const sizeC = Math.max(20, Math.min(28, Math.floor(576 / Math.max(unitsOf(info), 1))))
+      // 第一行顶边与头像顶边平齐（用户定）：基线 = 头像顶 36 + 字高 0.72*sizeT；第二行基线 +58
+      const baseT = 36 + Math.round(sizeT * 0.72)
+      const baseC = baseT + 58
       const out = path.join(dir, 'card.png')
       const args = [
         '-size', '720x152', 'xc:none',
@@ -976,10 +979,9 @@ async function tbRenderCard(m, head, info) {
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
         '-gravity', 'northwest', '-geometry', '+20+36', '-composite',
         '-font', tbFontPath(), '-pointsize', String(sizeT), '-fill', '#26221F',
-        // 两行文字整体与头像上下居中（用户定）：文字块中心 = 头像中心 = 画布中心 76，基线 55/113
-        '-gravity', 'northwest', '-annotate', '+124+55', head,
+        '-gravity', 'northwest', '-annotate', `+124+${baseT}`, head,
         '-pointsize', String(sizeC), '-fill', '#1F1B16',
-        '-annotate', '+124+113', info,
+        '-annotate', `+124+${baseC}`, info,
         out
       ]
       await new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
