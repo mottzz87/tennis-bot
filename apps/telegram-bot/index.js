@@ -947,11 +947,11 @@ async function tbFindMagick() {
   return null
 }
 
-async function tbRenderCard(m, head, info) {
+async function tbRenderCard(m, head, infoA, infoB) {
   try {
     const bin = await tbFindMagick()
     if (!bin || !m.organizerImage) return null
-    const key = `${m.organizerImage}|${head}|${info}`
+    const key = `${m.organizerImage}|${head}|${infoA}|${infoB}`
     const hit = tbStripCache.get(key)
     if (hit) return hit
     const fs = require('fs'); const os = require('os'); const path = require('path')
@@ -962,22 +962,24 @@ async function tbRenderCard(m, head, info) {
       if (!res.ok) return null
       const av = path.join(dir, 'av.img')
       fs.writeFileSync(av, Buffer.from(await res.arrayBuffer()))
-      // 字号自适应：全角按 1.0、半角按 0.55 估宽，过长自动缩小（整卡版 720x236，本地实测版式）
+      // 左右结构（用户定稿）：左圆角方头像，右列标题+内容两行；背景透明（xc:none）。
+      // 字号自适应：全角按 1.0、半角按 0.55 估宽，过长自动缩小（右列宽约 480，本地实测版式）
       const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
-      const size1 = Math.max(20, Math.min(30, Math.floor(530 / Math.max(unitsOf(head), 1))))
-      const size2 = Math.max(21, Math.min(33, Math.floor(664 / Math.max(unitsOf(info), 1))))
+      const sizeT = Math.max(20, Math.min(31, Math.floor(480 / Math.max(unitsOf(head), 1))))
+      const sizeI = Math.max(20, Math.min(31, Math.floor(480 / Math.max(unitsOf(infoA), unitsOf(infoB), 1))))
       const out = path.join(dir, 'card.png')
       const args = [
-        '-size', '720x236', 'xc:#FFFFFF',
-        '(', av, '-resize', '112x112^', '-gravity', 'center', '-extent', '112x112',
-          '(', '-size', '112x112', 'xc:black', '-fill', 'white', '-draw', 'circle 56,56 56,4', ')',
+        '-size', '720x216', 'xc:none',
+        '(', av, '-resize', '184x184^', '-gravity', 'center', '-extent', '184x184',
+          '(', '-size', '184x184', 'xc:black', '-fill', 'white', '-draw', 'roundrectangle 0,0 183,183 28,28', ')',
           '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
-        '-gravity', 'northwest', '-geometry', '+28+26', '-composite',
-        '-font', tbFontPath(), '-pointsize', String(size1), '-fill', '#26221F',
-        '-gravity', 'northwest', '-annotate', '+166+88', head,
-        '-pointsize', String(size2), '-fill', '#1F1B16',
-        '-annotate', '+28+192', info,
+        '-gravity', 'northwest', '-geometry', '+16+16', '-composite',
+        '-font', tbFontPath(), '-pointsize', String(sizeT), '-fill', '#26221F',
+        '-gravity', 'northwest', '-annotate', '+224+64', head,
+        '-pointsize', String(sizeI), '-fill', '#1F1B16',
+        '-annotate', '+224+128', infoA,
+        '-annotate', '+224+184', infoB,
         out
       ]
       await new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
@@ -1010,8 +1012,10 @@ async function sendTbList(bot, chatId, matches, foot) {
     // text_link 直达活动页（点文字行跳转、无弹框、不露原始 URL）。图片本身点击只能开看图器，
     // Telegram 不给 bot 挂跳转——这是平台限制。合成不可用时回退纯文字三行（链接行兜底）。
     const head = [m.organizer, (m.keywords || []).join('・'), m.surface].filter(Boolean).join('｜') || m.title
+    const infoA = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}）${fmtTbTime(d, e)}`
+    const infoB = `${m.seats}・${m.hours}h・${m.price}円`
     let sent = false
-    const card = await tbRenderCard(m, head, btn)
+    const card = await tbRenderCard(m, head, infoA, infoB)
     if (card) {
       try {
         await bot.sendPhoto(chatId, card, {
