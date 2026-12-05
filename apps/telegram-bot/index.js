@@ -925,7 +925,7 @@ async function sendTbList(bot, chatId, matches, foot) {
     const d = new Date(m.start)
     const e = new Date(m.end)
     const wd = '日月火水木金土'[d.getDay()]
-    const btn = `${d.getMonth() + 1}/${d.getDate()}(${wd}) ${fmtTbTime(d, e)} ${shortPlace(m.place)} ${m.seats} ${m.price}円${m.hours !== 2 ? ` ${m.hours}h` : ''}`
+    const btn = `${shortPlace(m.place)} ${d.getMonth() + 1}/${d.getDate()}(${wd}) ${fmtTbTime(d, e)} ${m.seats} ${m.price}円${m.hours !== 2 ? ` ${m.hours}h` : ''}`
     await bot.sendMessage(chatId, `${m.title}（主催：${m.organizer || '—'}）`, {
       reply_markup: { inline_keyboard: [[{ text: btn, url: m.url }]] },
       disable_web_page_preview: true
