@@ -2815,7 +2815,9 @@ async function start() {
   for (const b of bots) registerHandlers(b)
   console.log(`[telegram-bot] 启动成功，开始 polling（${bots.length} 个 bot）`)
 
-  // 定时提醒
+  // 定时提醒（用户 2026-12-06 定：启动不再补发已预约汇总——lastBookedReminderAt
+  // 初始化为启动时刻，首发等满一个间隔；周期汇总本身保留）
+  lastBookedReminderAt = Date.now()
   setInterval(pushBookedReminderBySchedule, 60 * 1000)
   setInterval(pushUpcomingReminder, 60 * 1000)
 }
