@@ -43,8 +43,7 @@ const PLACES = [
 ]
 // 自己主催的活动不收（用户本人，TennisBear 昵称）
 const SELF_NAMES = ['とうや']
-const LEVEL_MIN = 4
-const LEVEL_MAX = 6
+const LEVEL_TARGET = 5 // 等级规则（用户 2026-12-05 改定）：区间包含 Lv5 即可（原为整体落在 4–6 内）
 const DAY_CAP = 500
 const EVE_CAP = 700
 // 晚上时段起点按月 = 照明点灯时刻（用户 2026-12-05 指示按官方表写进系统）：
@@ -184,7 +183,7 @@ const tri = e.eventListTriangle?.text || ''
 if (/満員|締切/.test(tri)) return false
 if (e.lessonFlg || e.pickleballFlg || e.trialFlg) return false
 if (!e.minLevel ||!e.maxLevel) return false
-if (!(e.minLevel.id >= LEVEL_MIN && e.maxLevel.id <= LEVEL_MAX)) return false
+if (!(e.minLevel.id <= LEVEL_TARGET && e.maxLevel.id >= LEVEL_TARGET)) return false
 if (e.organizer?.name && SELF_NAMES.includes(e.organizer.name)) return false // 自己主催
 if (isWomenOnly(e.eventTitle)) return false
 if (/ジュニア/.test(String(e.eventTitle || ''))) return false
