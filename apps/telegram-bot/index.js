@@ -925,7 +925,7 @@ async function sendTbList(bot, chatId, matches, foot) {
     const d = new Date(m.start)
     const e = new Date(m.end)
     const wd = '日月火水木金土'[d.getDay()]
-    const btn = `🎈 ${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}） ${fmtTbTime(d, e)}・（${m.seats}人）・${m.hours}h・${m.price}円`
+    const btn = `🎈 ${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}） ${fmtTbTime(d, e)}・${m.seats}・${m.hours}h・${m.price}円`
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
     // 有主催头像时整条发成照片消息（头像图 + 第一行作 caption + 按钮），头像加载失败回退纯文本
     const head = [m.organizer, (m.keywords || []).join('・'), m.surface].filter(Boolean).join('｜') || m.title
