@@ -6,11 +6,13 @@
  * - 获取空位
  * - 执行预约
  *
- * 每个方法自行管理浏览器生命周期
+ * 扫描优先走纯 HTTP（http-scan.js），技术失败回退浏览器；预约仍走浏览器。
+ * 浏览器方法自行管理浏览器生命周期。
  */
 const { chromium } = require('playwright')
 const { createTrace, normalizeTimeRange, formatDateDisplayFromIso, setHumanPauseRange, captureFailureEvidence } = require('@tennis-bot/utils')
 const { parsePage } = require('./parser')
+const { fetchRawSlotsHttp } = require('./http-scan')
 const { clickSlot } = require('./booking')
 const {
   navigateToSports,
@@ -42,11 +44,52 @@ class IchikawaAdapter {
   }
 
   /**
-   * 扫描空位
+   * 扫描空位：优先纯 HTTP（http-scan），技术失败回退浏览器实现。
+   * 两条路径返回同形状的 raw 记录，在此处统一标准化。
    * @param {Object} platformConfig - 平台配置
    * @returns {Promise<Object[]>} Slot 数组
    */
   async fetchSlots(platformConfig) {
+    let rawData = null
+    if (platformConfig.HTTP_SCAN !== false) {
+      try {
+        rawData = await fetchRawSlotsHttp(this._baseUrl, platformConfig)
+      } catch (e) {
+        console.log(`[ichikawa] HTTP 扫描失败，回退浏览器扫描: ${e.message}`)
+      }
+    }
+    if (!rawData) {
+      rawData = await this._fetchRawSlotsViaBrowser(platformConfig)
+    }
+
+    // 标准化
+    const slots = rawData.map(d => {
+      const date = d.date
+      const time = normalizeTimeRange(d.time)
+      const dateDisplay = d.dateDisplay || formatDateDisplayFromIso(date)
+      const startHour = time.split('-')[0]
+      const endHour = time.split('-')[1]
+      return {
+        platform: PLATFORM_NAME,
+        place: d.place,
+        court: d.court,
+        date,
+        start: `${startHour}:00`,
+        end: `${endHour}:00`,
+        duration: (Number(endHour) - Number(startHour)) * 60,
+        available: true,
+        _raw: d
+      }
+    })
+
+    // 不在 adapter 层记日志：monitor 已按周期汇总「N 空位 无变化/DIFF」，避免重复刷屏
+    return slots
+  }
+
+  /**
+   * 浏览器版扫描（原实现），返回 parsePage 的 raw 记录
+   */
+  async _fetchRawSlotsViaBrowser(platformConfig) {
     const trace = createTrace()
     const browser = await chromium.launch({
       headless: true,
@@ -75,30 +118,7 @@ class IchikawaAdapter {
 
       // 解析数据
       const skipCourtContains = getSkipCourtContains(platformConfig)
-      const rawData = await parsePage(page, skipCourtContains)
-
-      // 标准化
-      const slots = rawData.map(d => {
-        const date = d.date
-        const time = normalizeTimeRange(d.time)
-        const dateDisplay = d.dateDisplay || formatDateDisplayFromIso(date)
-        const startHour = time.split('-')[0]
-        const endHour = time.split('-')[1]
-        return {
-          platform: PLATFORM_NAME,
-          place: d.place,
-          court: d.court,
-          date,
-          start: `${startHour}:00`,
-          end: `${endHour}:00`,
-          duration: (Number(endHour) - Number(startHour)) * 60,
-          available: true,
-          _raw: d
-        }
-      })
-
-      // 不在 adapter 层记日志：monitor 已按周期汇总「N 空位 无变化/DIFF」，避免重复刷屏
-      return slots
+      return await parsePage(page, skipCourtContains)
 
     } finally {
       await browser.close()
