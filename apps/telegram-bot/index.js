@@ -962,25 +962,25 @@ async function tbRenderCard(m, head, info) {
       if (!res.ok) return null
       const av = path.join(dir, 'av.img')
       fs.writeFileSync(av, Buffer.from(await res.arrayBuffer()))
-      // 左右结构（用户定稿）：左 40pt 头像（80px@2x），右列两行——标题行 + 内容单行（不换行）；
-      // 背景透明（xc:none）。字号自适应：全角 1.0、半角 0.55 估宽，过长缩小（右列宽约 576）
+      // 列表行结构（用户参照微信服务通知定稿）：左圆角方头像撑满行高，右列紧凑两行——
+      // 标题深色大字（顶边与头像顶边平齐）+ 内容灰色小字（单行不换行）；背景透明（xc:none）。
+      // 字号自适应：全角 1.0、半角 0.55 估宽，过长缩小（右列宽约 576，本地实测版式）
       const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
       const sizeT = Math.max(20, Math.min(32, Math.floor(576 / Math.max(unitsOf(head), 1))))
-      const sizeC = Math.max(20, Math.min(28, Math.floor(576 / Math.max(unitsOf(info), 1))))
-      // 第一行顶边与头像顶边平齐（用户定）：基线 = 头像顶 36 + 字高 0.72*sizeT；第二行基线 +58
-      const baseT = 36 + Math.round(sizeT * 0.72)
-      const baseC = baseT + 58
+      const sizeC = Math.max(19, Math.min(24, Math.floor(576 / Math.max(unitsOf(info), 1)), Math.round(sizeT * 0.8)))
+      const baseT = 20 + Math.round(sizeT * 0.74)
+      const baseC = baseT + Math.round(sizeT * 1.55)
       const out = path.join(dir, 'card.png')
       const args = [
-        '-size', '720x152', 'xc:none',
-        '(', av, '-resize', '80x80^', '-gravity', 'center', '-extent', '80x80',
-          '(', '-size', '80x80', 'xc:black', '-fill', 'white', '-draw', 'roundrectangle 0,0 79,79 18,18', ')',
+        '-size', '720x124', 'xc:none',
+        '(', av, '-resize', '84x84^', '-gravity', 'center', '-extent', '84x84',
+          '(', '-size', '84x84', 'xc:black', '-fill', 'white', '-draw', 'roundrectangle 0,0 83,83 20,20', ')',
           '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
-        '-gravity', 'northwest', '-geometry', '+20+36', '-composite',
+        '-gravity', 'northwest', '-geometry', '+20+20', '-composite',
         '-font', tbFontPath(), '-pointsize', String(sizeT), '-fill', '#26221F',
         '-gravity', 'northwest', '-annotate', `+124+${baseT}`, head,
-        '-pointsize', String(sizeC), '-fill', '#1F1B16',
+        '-pointsize', String(sizeC), '-fill', '#8A8A8A',
         '-annotate', `+124+${baseC}`, info,
         out
       ]
