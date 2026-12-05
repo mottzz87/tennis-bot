@@ -1677,7 +1677,7 @@ function registerHandlers(bot) {
     const minRow = snapshotToken ? buildMinRow(snapshotToken, min)
       : (placeSwitch ? buildMinRowPlace(placeSwitch.platform, placeSwitch.place, min) : null)
     if (slots.length === 0) {
-      const tag = min > 0 ? `（连续 ≥${min}h）` : ''
+      const tag = min > 0 ? `（${min}h 场次）` : ''
       await bot.sendMessage(chatId, `📍 ${place}${tag}：暂无可约的连续时段`, {
         reply_markup: { inline_keyboard: minRow ? [minRow] : [] }
       })
@@ -1690,7 +1690,7 @@ function registerHandlers(bot) {
         callback_data: `book_${slotToken(d.ucode)}`
       }])
       if (minRow && i + CHUNK >= slots.length) buttons.push(minRow)
-      const tag = min > 0 ? ` · 连续 ≥${min}h` : ''
+      const tag = min > 0 ? ` · ${min}h 场次` : ''
       const h = `📍 ${place}（${slots.length} 个${tag}）${i === 0 ? '' : `\n（第 ${i / CHUNK + 1} 页）`}`
       await bot.sendMessage(chatId, h, { reply_markup: { inline_keyboard: buttons } })
     }
@@ -1786,7 +1786,7 @@ function registerHandlers(bot) {
 
     if (data === 'quick_min3' || data === 'quick_min4') {
       const min = data === 'quick_min3' ? 3 : 4
-      await bot.answerCallbackQuery(query.id, { text: `⏱️ 连续 ≥${min}h` })
+      await bot.answerCallbackQuery(query.id, { text: `⏱️ ${min}h 场次` })
       await showMinPlacePicker(bot, chatId, min)
       return
     }
@@ -1860,7 +1860,7 @@ function registerHandlers(bot) {
       const sep = rest.indexOf('_')
       const min = Number(rest.slice(0, sep)) || 0
       const token = rest.slice(sep + 1)
-      await bot.answerCallbackQuery(query.id, { text: min > 0 ? `筛选连续 ≥${min}h` : '显示全部' })
+      await bot.answerCallbackQuery(query.id, { text: min > 0 ? `切换到 ${min}h 场次` : '显示全部' })
       try {
         const res = await monitorApi('GET', `/api/push-snapshot/${encodeURIComponent(token)}${min > 0 ? `?min=${min}` : ''}`)
         if (res.status === 404) {
@@ -1885,7 +1885,7 @@ function registerHandlers(bot) {
       const [minStr, platform, ...placeParts] = data.slice('viewminp_'.length).split('|')
       const place = placeParts.join('|')
       const min = Number(minStr) || 0
-      await bot.answerCallbackQuery(query.id, { text: min > 0 ? `筛选连续 ≥${min}h` : '显示全部' })
+      await bot.answerCallbackQuery(query.id, { text: min > 0 ? `切换到 ${min}h 场次` : '显示全部' })
       try {
         const res = await monitorApi('GET',
           `/api/place/${encodeURIComponent(platform)}/${encodeURIComponent(place)}${min > 0 ? `?min=${min}` : ''}`)
@@ -1904,7 +1904,7 @@ function registerHandlers(bot) {
       const [, minStr, platform, ...rest] = data.split('|')
       const place = rest.join('|')
       const min = Number(minStr) || 0
-      await bot.answerCallbackQuery(query.id, { text: `⏱️ 连续 ≥${min}h` })
+      await bot.answerCallbackQuery(query.id, { text: `⏱️ ${min}h 场次` })
       try {
         const res = await monitorApi('GET',
           `/api/place/${encodeURIComponent(platform)}/${encodeURIComponent(place)}?min=${min}`)

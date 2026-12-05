@@ -1029,15 +1029,14 @@ async function checkDelayedAutoBook() {
   }
 }
 
-// // 用某场地的原始小时格按指定阈值重新合并，等价于「把 MIN_CONTINUOUS_HOURS 临时当成 hours」：
-// merge → enrich → filter → 周末/祝日优先，与定时扫描同一管线，只是阈值来自本次请求。
-// 仅在本次请求内生效，不写配置、不影响自动抓取。
+// // 「选 Nh 场次」：用某场地的原始小时格按整块时长切分（mergeExactChunks，用户 2026-12-05 定）：
+// 连续空位从段首切成 Nh 一块的场次、尾巴丢弃；之后 enrich → filter → 周末/祝日优先，
+// 与定时扫描同一后段管线。仅在本次请求内生效，不写配置、不影响自动抓取。
 function rematchPlaceSlots(platform, place, hours, rawCells) {
   const platformConfig = config.getPlatform(platform)
   const raw = (rawCells || []).filter(s => s.place === place)
   if (raw.length === 0) return []
-  const golden = Array.isArray(platformConfig.GOLDEN_TIME_FILTER) ? platformConfig.GOLDEN_TIME_FILTER : []
-  const merged = core.mergeContiguousSlots(raw, Number(hours) * 60, golden)
+  const merged = core.mergeExactChunks(raw, Number(hours) * 60)
   const filtered = core.filterSlotsByConfig(enrichSlots(merged, platform, platformConfig), platformConfig)
   registerEphemeralSlots(filtered)
   return sortWeekendOrHolidayFirst(filtered)

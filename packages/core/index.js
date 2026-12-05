@@ -150,11 +150,8 @@ function filterSlotsAuto(data, platformConfig) {
 // 输出带 courts 字段：按拼接先后顺序排列的场地计数序列（如 "4J" / "DC"）。
 // preferredWindows（可选，如 ["7-9","16-18"]）：黄金时段。连续链在黄金时段边界处断开，
 // 使拼接结果尽可能落在某个黄金时段内（如 7-11 → 7-9 + 9-11），不配置时保持原最长链行为。
-// 例外（2026-12-05 优化）：阈值 >= 3h 时不再按黄金时段断链——断开后的碎片大多不足 3h，
-// 会让明明存在的长时段（如 17-22 全空、黄金 19-21）在 ≥3h 视图里凭空消失。
-// 切窗（2026-12-05 优化）：合并结果超过 4h 的长链按时长均分成多个 <= 4h 的窗
-// （如 08-18 的 10h → 4h+3h+3h），每个窗都是可直接预约的一场；窗数同时受阈值约束，
-// 每窗不得低于 minMinutes（冲突时保阈值，单窗可略超 4h）。
+// 例外（2026-12-05）：阈值 >= 3h 时不再按黄金时段断链——断开后的碎片大多不足 3h，
+// 会让明明存在的长时段（如 17-22 全空、黄金 19-21）在长时视图里凭空消失。
 function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
   if (!Array.isArray(slots) || slots.length === 0) return []
 
@@ -176,40 +173,6 @@ function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
       if (!gsMin || !geMin || geMin <= gsMin) return false
       return st >= gsMin && en <= geMin
     })
-  }
-
-  // 合并结果的单窗上限：超过则均分切窗（见函数头注释）
-  const MAX_MERGE_WINDOW_MIN = 240
-  const splitRun = run => {
-    const totalMin = run.reduce((a, s) => a + Number(s.duration || 60), 0)
-    if (totalMin <= MAX_MERGE_WINDOW_MIN) return [run]
-    const n = Math.max(1, Math.min(
-      Math.ceil(totalMin / MAX_MERGE_WINDOW_MIN),
-      Math.floor(totalMin / Math.max(minMinutes, 1))
-    ))
-    if (n <= 1) return [run]
-    const windows = []
-    let cur = []
-    let curMin = 0
-    let doneMin = 0
-    for (let i = 0; i < run.length; i++) {
-      cur.push(run[i])
-      curMin += Number(run[i].duration || 60)
-      if (windows.length < n - 1 && run.length - i - 1 > 0) {
-        const target = (totalMin - doneMin) / (n - windows.length)
-        if (curMin >= target) { windows.push(cur); doneMin += curMin; cur = []; curMin = 0 }
-      }
-    }
-    if (cur.length) windows.push(cur)
-    // 兜底：末窗不足阈值时并回前一窗（格时长不齐时可能发生）
-    if (windows.length > 1) {
-      const lastMin = windows[windows.length - 1].reduce((a, s) => a + Number(s.duration || 60), 0)
-      if (lastMin < minMinutes) {
-        const last = windows.pop()
-        windows[windows.length - 1].push(...last)
-      }
-    }
-    return windows
   }
 
   const buildMerged = run => {
@@ -265,7 +228,7 @@ function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
       if (run.length === 1 && totalMin < minMinutes) {
         leftover.push(run[0]) // 单条且不足阈值 → 阶段二尝试跨场地
       } else if (totalMin >= minMinutes) {
-        for (const w of splitRun(run)) out.push(buildMerged(w))
+        out.push(buildMerged(run))
       } else {
         leftover.push(...run) // 罕见：多段但不足阈值 → 退回单条
       }
@@ -283,8 +246,99 @@ function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
   for (const list of looseGroups.values()) {
     chainSorted(list, run => {
       const totalMin = run.reduce((a, s) => a + Number(s.duration || 60), 0)
-      if (totalMin >= minMinutes) for (const w of splitRun(run)) out.push(buildMerged(w))
+      if (totalMin >= minMinutes) out.push(buildMerged(run))
     })
+  }
+
+  return out
+}
+
+// 按整块时长切分（「选 3h / 4h 场次」专用，用户 2026-12-05 定）：
+// 同场地连续空位从段首起切成 chunkMinutes 一块的场次，余下不足一块的尾巴丢弃
+// （如 08-18 全空、chunk=3h → 08-11、11-14、14-17，尾 17-18 丢弃）；
+// 单面凑不满一块的，再跨面按时间拼接后同样切块。不做黄金时段断链（切块语义优先）。
+// 格时长大于 chunk 时（如市川 2h 格切 3h）单块向上取整到整格，可略超 chunk。
+function mergeExactChunks(slots, chunkMinutes) {
+  if (!Array.isArray(slots) || slots.length === 0 || !(chunkMinutes > 0)) return []
+
+  const out = []
+  const leftover = []
+
+  const buildMerged = run => {
+    const totalMin = run.reduce((a, s) => a + Number(s.duration || 60), 0)
+    const courts = courtSeq(run)
+    return {
+      platform: run[0].platform,
+      place: run[0].place,
+      court: combinedCourtName(run, courts),
+      date: run[0].date,
+      start: run[0].start,
+      end: run[run.length - 1].end,
+      duration: totalMin,
+      available: true,
+      courts,
+      group: run[0].group
+    }
+  }
+
+  // 按开始时间排序后切连续链（仅时间不接续处断开）
+  const chainRuns = list => {
+    const runs = []
+    let run = []
+    for (const s of list.slice().sort((a, b) => String(a.start).localeCompare(String(b.start)))) {
+      const prev = run[run.length - 1]
+      if (prev && prev.end !== s.start) { runs.push(run); run = [] }
+      run.push(s)
+    }
+    if (run.length) runs.push(run)
+    return runs
+  }
+
+  // 从段首起切整块；尾巴不足 chunk 直接丢弃
+  const cutRun = run => {
+    const pieces = []
+    let cur = []
+    let curMin = 0
+    for (const s of run) {
+      cur.push(s)
+      curMin += Number(s.duration || 60)
+      if (curMin >= chunkMinutes) { pieces.push(cur); cur = []; curMin = 0 }
+    }
+    return pieces
+  }
+
+  const totalOf = run => run.reduce((a, s) => a + Number(s.duration || 60), 0)
+
+  // 阶段一：同场地连续段切块；整段不足一块的进阶段二
+  const groups = new Map()
+  for (const s of slots) {
+    const key = `${s.place}|${s.date}|${s.court}`
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(s)
+  }
+  for (const list of groups.values()) {
+    for (const run of chainRuns(list)) {
+      if (totalOf(run) >= chunkMinutes) {
+        for (const piece of cutRun(run)) out.push(buildMerged(piece))
+      } else {
+        leftover.push(...run)
+      }
+    }
+  }
+
+  // 阶段二：单面凑不满的跨面按时间拼接（同场地+日期+组），成链后同样切块
+  const looseGroups = new Map()
+  for (const s of leftover) {
+    const key = `${s.place}|${s.date}|${s.group || ''}`
+    if (!looseGroups.has(key)) looseGroups.set(key, [])
+    looseGroups.get(key).push(s)
+  }
+  for (const list of looseGroups.values()) {
+    for (const run of chainRuns(list)) {
+      if (totalOf(run) >= chunkMinutes) {
+        for (const piece of cutRun(run)) out.push(buildMerged(piece))
+      }
+    }
   }
 
   return out
@@ -817,6 +871,7 @@ module.exports = {
   filterSlotsByConfig,
   resolveCourtGroup,
   mergeContiguousSlots,
+  mergeExactChunks,
   courtSeq,
   combinedCourtName,
   getAutoRules,
