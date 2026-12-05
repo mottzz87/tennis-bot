@@ -992,11 +992,12 @@ async function tbRenderCard(m, head, info) {
       while (sub.w > BUDGET && sizeC > 15) { sizeC -= 2; sub = await tbTextLayer(bin, font, info, sizeC, '#1F1B16', dir, 's') }
       const gap = Math.round(sizeT * 0.55)
       const blockH = title.h + gap + sub.h
-      const avTop = blockH <= 76 ? 16 : Math.round((blockH - 76) / 2) + 16
-      const H = avTop + Math.max(76, blockH) + 16
+      const avTop = blockH <= 76 ? 12 : Math.round((blockH - 76) / 2) + 12
+      const H = avTop + Math.max(76, blockH) + 10
       const out = path.join(dir, 'card.png')
       const args = [
-        '-size', `720x${H}`, 'xc:none',
+        // 不透明白底（原透明底被 Telegram 压平时底部出灰边，改实底消除）；上 12 下 10 紧凑边距
+        '-size', `720x${H}`, 'xc:#FFFFFF',
         '(', av, '-resize', '76x76^', '-gravity', 'center', '-extent', '76x76',
           '(', '-size', '76x76', 'xc:black', '-fill', 'white', '-draw', 'roundrectangle 0,0 75,75 16,16', ')',
           '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
