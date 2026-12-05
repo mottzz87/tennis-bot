@@ -347,11 +347,10 @@ function mergeExactChunks(slots, chunkMinutes) {
 // 拼接顺序的场地序列：连续同一场地合并为"N字母"，N>1 才带小时数
 // （Ａ面12-13+Ａ面13-14 → "2A"；Ａ面12-13+Ｂ面13-14 → "AB"）
 
-// 优先块长切块（用户 2026-12-06 定，江户川主流水线用）：同面连续段先按 preferMinutes
-// 贪心切，余段按规则收尾——4h 余段切 2+2（不切 3+1 浪费 1h），3h 成块，2h 成块，
-// 不足 minMinutes 的尾巴丢弃；不保留黄金时段断点（整段连续切）。同面凑不满
-// minMinutes 的格进阶段二跨面拼接，成链后用同一套切法。preferMinutes 应为
-// minMinutes 的整数倍附近取值（现行 180/120），切块按累计分钟对齐到整块边界。
+// 优先块长切块（用户 2026-12-06 定，江户川主流水线用）：同面连续段按 preferMinutes
+// 优先切块、余段按 planPieces 的通用口径收尾（详见函数内注释）；不保留黄金时段
+// 断点（整段连续切）。同面凑不满 minMinutes 的格进阶段二跨面拼接，成链后同样切。
+// preferMinutes 现行取值 120（默认）/180/240，minMinutes=120。
 function mergePreferChunks(slots, preferMinutes, minMinutes) {
   if (!Array.isArray(slots) || slots.length === 0 || !(preferMinutes > 0) || !(minMinutes > 0)) return []
 
@@ -389,18 +388,23 @@ function mergePreferChunks(slots, preferMinutes, minMinutes) {
 
   const totalOf = run => run.reduce((a, s) => a + Number(s.duration || 60), 0)
 
-  // 一段总长 T 的切块计划（分钟数组）：贪心 prefer，余段 4h→2+2、3h→3、2h→2、<2h 丢弃
+  // 一段总长 T 的切块计划（分钟数组）。通用口径（用户 2026-12-06 01:03 定）：
+  // 以 prefer 为优先块长贪心切；余下正好 3h → 一块 3h（prefer=3 时即其本身）；
+  // prefer=3 时余下 4h → 2+2；切 prefer 会留下 <min 碎尾时保 prefer、碎尾丢弃；
+  // 余下 2h → 一块 2h；<2h 丢弃。例：prefer=2 → 5h=[2,3]、7h=[2,2,3]；
+  // prefer=3 → 4h=[2,2]、7h=[3,2,2]、10h=[3,3,2,2]；prefer=4 → 6h=[4,2]、7h=[4,3]。
   const planPieces = (T) => {
     const sizes = []
     let rem = T
-    while (rem > preferMinutes + minMinutes) { sizes.push(preferMinutes); rem -= preferMinutes }
-    if (rem === minMinutes * 2 && minMinutes * 2 !== preferMinutes) {
-      sizes.push(minMinutes, minMinutes)
-    } else if (rem >= preferMinutes) {
-      sizes.push(preferMinutes); rem -= preferMinutes
-      if (rem >= minMinutes) sizes.push(rem >= preferMinutes ? preferMinutes : rem)
-    } else if (rem >= minMinutes) {
-      sizes.push(rem)
+    while (rem >= preferMinutes) {
+      const after = rem - preferMinutes
+      if (after === 0 || after >= minMinutes) { sizes.push(preferMinutes); rem = after } else break
+    }
+    if (rem >= minMinutes) {
+      if (rem === 180 && preferMinutes !== 180) sizes.push(180)
+      else if (rem === 240 && preferMinutes === 180) sizes.push(120, 120)
+      else if (rem > preferMinutes) sizes.push(preferMinutes)
+      else sizes.push(rem)
     }
     return sizes
   }
