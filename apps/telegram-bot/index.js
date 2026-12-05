@@ -962,26 +962,28 @@ async function tbRenderCard(m, head, info) {
       if (!res.ok) return null
       const av = path.join(dir, 'av.img')
       fs.writeFileSync(av, Buffer.from(await res.arrayBuffer()))
-      // 列表行结构（用户参照微信服务通知定稿）：左圆角方头像撑满行高，右列紧凑两行——
-      // 标题深色大字（顶边与头像顶边平齐）+ 内容灰色小字（单行不换行）；背景透明（xc:none）。
-      // 字号自适应：全角 1.0、半角 0.55 估宽，过长缩小（右列宽约 576，本地实测版式）
+      // 列表行结构（用户参照微信服务通知，实测其比例定稿）：左圆角方头像，右列两行文字块
+      // 相对头像上下居中（参照图实测上下留白对称）、行距紧（基线距 1.16*标题字号）、
+      // 标题深色大字 + 内容灰色小字（0.7*标题字号，单行不换行）；背景透明（xc:none）。
+      // 字号自适应：全角 1.0、半角 0.55 估宽，过长缩小（右列宽约 594）
       const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
-      const sizeT = Math.max(20, Math.min(32, Math.floor(576 / Math.max(unitsOf(head), 1))))
-      const sizeC = Math.max(19, Math.min(24, Math.floor(576 / Math.max(unitsOf(info), 1)), Math.round(sizeT * 0.8)))
-      const baseT = 20 + Math.round(sizeT * 0.74)
-      const baseC = baseT + Math.round(sizeT * 1.55)
+      const sizeT = Math.max(20, Math.min(32, Math.floor(594 / Math.max(unitsOf(head), 1))))
+      const sizeC = Math.max(18, Math.min(24, Math.floor(594 / Math.max(unitsOf(info), 1)), Math.round(sizeT * 0.7)))
+      const blockH = 0.72 * sizeT + 1.16 * sizeT + 0.15 * sizeC
+      const baseT = Math.round(16 + (76 - blockH) / 2 + 0.72 * sizeT)
+      const baseC = baseT + Math.round(1.16 * sizeT)
       const out = path.join(dir, 'card.png')
       const args = [
-        '-size', '720x124', 'xc:none',
-        '(', av, '-resize', '84x84^', '-gravity', 'center', '-extent', '84x84',
-          '(', '-size', '84x84', 'xc:black', '-fill', 'white', '-draw', 'roundrectangle 0,0 83,83 20,20', ')',
+        '-size', '720x108', 'xc:none',
+        '(', av, '-resize', '76x76^', '-gravity', 'center', '-extent', '76x76',
+          '(', '-size', '76x76', 'xc:black', '-fill', 'white', '-draw', 'roundrectangle 0,0 75,75 16,16', ')',
           '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
-        '-gravity', 'northwest', '-geometry', '+20+20', '-composite',
+        '-gravity', 'northwest', '-geometry', '+16+16', '-composite',
         '-font', tbFontPath(), '-pointsize', String(sizeT), '-fill', '#26221F',
-        '-gravity', 'northwest', '-annotate', `+124+${baseT}`, head,
+        '-gravity', 'northwest', '-annotate', `+110+${baseT}`, head,
         '-pointsize', String(sizeC), '-fill', '#8A8A8A',
-        '-annotate', `+124+${baseC}`, info,
+        '-annotate', `+110+${baseC}`, info,
         out
       ]
       await new Promise((resolve, reject) => execFile(bin, args, { timeout: 15000 }, e => e ? reject(e) : resolve()))
