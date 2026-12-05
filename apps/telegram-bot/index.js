@@ -887,9 +887,24 @@ async function quickSchedule(bot, chatId) {
   }
 }
 
-// TennisBear 符合活动列表（数据来自预订机上的 tb-service 接口，静默扫描、点开才看）
+// TennisBear 符合活动列表（数据来自监控机上的 tb-service 接口，静默扫描、点开才看）
 // 展示口径（用户定）：只给日期、时间、场地、金额、主催，纯文本不加图标装饰
+// 服务不可用时兜底：bot 直接跑一轮扫描（apps/tb-service/scan.js），保证按钮可用
+function fmtTbMatches(matches, foot) {
+  const hh = (x) => `${String(x.getHours()).padStart(2, '0')}:${String(x.getMinutes()).padStart(2, '0')}`
+  if (matches.length === 0) return `TennisBear 符合活动\n当前没有符合条件的活动\n${foot}`
+  const lines = matches.slice(0, 12).map(m => {
+    const d = new Date(m.start)
+    const e = new Date(m.end)
+    const wd = '日月火水木金土'[d.getDay()]
+    return `${d.getMonth() + 1}/${d.getDate()}(${wd}) ${hh(d)}-${hh(e)}\n${m.place}\n${m.price}円${m.hours !== 2 ? `（${m.hours}h）` : ''}\n主催：${m.organizer || '—'}\n${m.url}`
+  })
+  const more = matches.length > 12 ? `\n…还有 ${matches.length - 12} 场` : ''
+  return `TennisBear 符合活动（共 ${matches.length} 场）\n\n${lines.join('\n\n')}${more}\n\n${foot}`
+}
+
 async function quickTbMatches(bot, chatId) {
+  const hh = (x) => `${String(x.getHours()).padStart(2, '0')}:${String(x.getMinutes()).padStart(2, '0')}`
   try {
     const [st, res] = await Promise.all([
       tbApi('GET', '/api/tb/status'),
@@ -897,26 +912,25 @@ async function quickTbMatches(bot, chatId) {
     ])
     const matches = res.data?.matches || []
     const info = st.data || {}
-    const hh = (x) => `${String(x.getHours()).padStart(2, '0')}:${String(x.getMinutes()).padStart(2, '0')}`
     const asOf = info.lastRunAt ? new Date(info.lastRunAt) : null
     const asOfTxt = asOf ? `${asOf.getMonth() + 1}/${asOf.getDate()} ${hh(asOf)}` : '—'
-    const foot = `上次扫描 ${asOfTxt}，每 ${info.intervalMinutes || 60} 分钟一轮`
-    if (matches.length === 0) {
-      await bot.sendMessage(chatId, `TennisBear 符合活动\n当前没有符合条件的活动\n${foot}`)
-      return
-    }
-    const lines = matches.slice(0, 12).map(m => {
-      const d = new Date(m.start)
-      const e = new Date(m.end)
-      const wd = '日月火水木金土'[d.getDay()]
-      return `${d.getMonth() + 1}/${d.getDate()}(${wd}) ${hh(d)}-${hh(e)}\n${m.place}\n${m.price}円${m.hours !== 2 ? `（${m.hours}h）` : ''}\n主催：${m.organizer || '—'}\n${m.url}`
-    })
-    const more = matches.length > 12 ? `\n…还有 ${matches.length - 12} 场` : ''
-    await bot.sendMessage(chatId,
-      `TennisBear 符合活动（共 ${matches.length} 场）\n\n${lines.join('\n\n')}${more}\n\n${foot}`,
-      { disable_web_page_preview: true })
+    await bot.sendMessage(chatId, fmtTbMatches(matches, `上次扫描 ${asOfTxt}，每 ${info.intervalMinutes || 60} 分钟一轮`), { disable_web_page_preview: true })
   } catch (e) {
-    await bot.sendMessage(chatId, `获取 TennisBear 活动失败: ${e.message}`)
+    try {
+      await bot.sendMessage(chatId, 'TennisBear 扫描服务未就绪，正在实时扫描，稍等…')
+      const { execFile } = require('child_process')
+      const scanPath = require('path').join(__dirname, '../tb-service/scan.js')
+      const stdout = await new Promise((resolve, reject) => {
+        execFile('node', [scanPath, '--json'], { maxBuffer: 16 * 1024 * 1024, timeout: 240000 }, (err, out) => err ? reject(err) : resolve(out))
+      })
+      const { matches } = JSON.parse(stdout.toString())
+      matches.sort((a, b) => a.start.localeCompare(b.start))
+      const now = new Date()
+      await bot.sendMessage(chatId, fmtTbMatches(matches, `实时扫描 ${now.getMonth() + 1}/${now.getDate()} ${hh(now)}`), { disable_web_page_preview: true })
+    } catch (e2) {
+      const detail = (e2 && (e2.message || (e2.errors || []).map(x => x.message).join('; '))) || String(e2)
+      await bot.sendMessage(chatId, `获取 TennisBear 活动失败: ${detail}`)
+    }
   }
 }
 
