@@ -2928,7 +2928,9 @@ async function scanPlatform(name, options = {}) {
       }
       if (config.getEffective('NOTIFY_ADDED', name) !== false && pushAdded.length > 0) {
         console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送新增通知 ${pushAdded.length}`)
-        await sendTelegram(pushAdded, currentVersion, '', { weekendOnly })
+        // 新增通知标题（用户 2026-12-06 08:50 定）：✨ 有新场地（原 ✨ 图标 + 简化文案，
+        // 不再用「点击直接预约」长提示，也不沿用第一条信息占位）
+        await sendTelegram(pushAdded, currentVersion, '✨ 有新场地', { weekendOnly })
       }
       await autoBookPlatform(name, added, platformConfig, trace)
     }
