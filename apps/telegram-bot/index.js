@@ -968,7 +968,8 @@ async function tbRenderCard(m, head, info) {
       // 字号自适应：全角 1.0、半角 0.55 估宽，过长缩小（右列宽约 594）
       const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
       const sizeT = Math.max(20, Math.min(32, Math.floor(594 / Math.max(unitsOf(head), 1))))
-      const sizeC = Math.max(18, Math.min(24, Math.floor(594 / Math.max(unitsOf(info), 1)), Math.round(sizeT * 0.7)))
+      // 主次反转（用户定）：第一行稍灰退后，第二行深色加大做主信息
+      const sizeC = Math.max(19, Math.min(28, Math.floor(594 / Math.max(unitsOf(info), 1)), sizeT))
       const blockH = 0.72 * sizeT + 1.16 * sizeT + 0.15 * sizeC
       const baseT = Math.round(16 + (76 - blockH) / 2 + 0.72 * sizeT)
       const baseC = baseT + Math.round(1.16 * sizeT)
@@ -980,9 +981,9 @@ async function tbRenderCard(m, head, info) {
           '-alpha', 'off', '-compose', 'CopyOpacity', '-composite', ')',
         '-compose', 'Over', // 括号内的 CopyOpacity 会泄漏到外层，必须重置，否则外层合成只剩遮罩
         '-gravity', 'northwest', '-geometry', '+16+16', '-composite',
-        '-font', tbFontPath(), '-pointsize', String(sizeT), '-fill', '#26221F',
+        '-font', tbFontPath(), '-pointsize', String(sizeT), '-fill', '#6E6A63',
         '-gravity', 'northwest', '-annotate', `+110+${baseT}`, head,
-        '-pointsize', String(sizeC), '-fill', '#8A8A8A',
+        '-pointsize', String(sizeC), '-fill', '#1F1B16',
         '-annotate', `+110+${baseC}`, info,
         out
       ]
