@@ -967,12 +967,14 @@ async function tbRenderCard(m, head, info) {
       // 标题深色大字 + 内容灰色小字（0.7*标题字号，单行不换行）；背景透明（xc:none）。
       // 字号自适应：全角 1.0、半角 0.55 估宽，过长缩小（右列宽约 594）
       const unitsOf = (s) => [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xFF ? 1 : 0.55), 0)
-      const sizeT = Math.max(20, Math.min(32, Math.floor(594 / Math.max(unitsOf(head), 1))))
-      // 主次反转（用户定）：第一行稍灰退后，第二行深色加大做主信息
-      const sizeC = Math.max(19, Math.min(28, Math.floor(594 / Math.max(unitsOf(info), 1)), sizeT))
-      const blockH = 0.72 * sizeT + 1.16 * sizeT + 0.15 * sizeC
+      // 主次反转（用户定）：第一行稍灰退后，第二行深色做主信息且字号比第一行稍大一点点；
+      // 内容行更长，同宽下要它更大就得让标题行让位：先定内容字号，标题字号压到其 -2
+      const sizeC = Math.max(20, Math.min(30, Math.floor(594 / Math.max(unitsOf(info), 1))))
+      const sizeT = Math.max(19, Math.min(32, Math.floor(594 / Math.max(unitsOf(head), 1)), sizeC - 2))
+      const gapC = Math.round(1.15 * sizeC)
+      const blockH = 0.72 * sizeT + gapC + 0.25 * sizeC
       const baseT = Math.round(16 + (76 - blockH) / 2 + 0.72 * sizeT)
-      const baseC = baseT + Math.round(1.16 * sizeT)
+      const baseC = baseT + gapC
       const out = path.join(dir, 'card.png')
       const args = [
         '-size', '720x108', 'xc:none',
