@@ -248,10 +248,10 @@ if (!(hours > 0)) continue
 const per2h = Math.round(price * 2 / hours)
 const cap = start.getHours() < EVE_FROM_HOUR? DAY_CAP: EVE_CAP
 // 长时场（3–4h，用户 2026-12-05 定）：不用折 2h 上限，改用长时专用口径——
-// 白天看总价：3h ≤700 円 / 4h ≤1000 円（中间时长就近档）；晚上看时均：≤350 円/h
+// 白天看总价：3h ≤750 円 / 4h ≤1000 円（中间时长就近档）；晚上看时均：≤350 円/h
 let pass
 if (hours >= 3 && hours <= 4) {
-pass = start.getHours() < EVE_FROM_HOUR? price <= (hours < 3.5? 700: 1000): (price / hours) <= 350
+pass = start.getHours() < EVE_FROM_HOUR? price <= (hours < 3.5? 750: 1000): (price / hours) <= 350
 } else {
 pass = per2h <= cap
 }
