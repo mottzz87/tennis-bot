@@ -2801,8 +2801,15 @@ async function scanPlatform(name, options = {}) {
     if (st.firstRun) {
       st.firstRun = false
       console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 首次运行 ${filtered.length} 空位 · ${formatDuration(Date.now() - scanStart)}`)
-      // 首次运行不推送（用户 2026-12-06 定：启动只落基线，用到时重新扫描即可；
-      // 原 PUSH_ON_INIT 全量推送/暂无消息自此停用）
+      // 首次运行推送（2026-12-06 06:38 用户改回：启动时还是推一下全量；
+      // 01:06 曾关掉、06:38 恢复原 PUSH_ON_INIT 行为）
+      if (!silent && config.getEffective('PUSH_ON_INIT', name) !== false) {
+        if (filtered.length > 0) {
+          await sendTelegram(filtered, currentVersion, undefined, { weekendOnly })
+        } else {
+          await sendNoSlotsMessageFor(name)
+        }
+      }
       st.lastSet = nextUids
       saveLastSets()
       return
