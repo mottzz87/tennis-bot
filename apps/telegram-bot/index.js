@@ -1661,11 +1661,21 @@ function registerHandlers(bot) {
     return [opt('全部', 0), opt('≥3h', 3), opt('≥4h', 4)]
   }
 
+  // 场地视图（菜单入口/旧按钮）的阈值切换行：回调带 platform|place，现查现合并（2026-12-05 优化 C）
+  function buildMinRowPlace(platform, place, current) {
+    const opt = (label, h) => ({
+      text: `${Number(h) === Number(current) ? '✅ ' : ''}${label}`,
+      callback_data: `viewminp_${h}|${platform}|${place}`
+    })
+    return [opt('全部', 0), opt('≥3h', 3), opt('≥4h', 4)]
+  }
+
   // 渲染某场地空位：每 10 条一条消息，最后一页附阈值切换行；snapshotToken 为空时（旧按钮）不提供切换
-  async function sendPlaceView(bot, chatId, { platform, place, slots, snapshotToken, min }) {
+  async function sendPlaceView(bot, chatId, { platform, place, slots, snapshotToken, min, placeSwitch }) {
     const pc = await getPlatformConfig(platform)
     const CHUNK = 10
-    const minRow = snapshotToken ? buildMinRow(snapshotToken, min) : null
+    const minRow = snapshotToken ? buildMinRow(snapshotToken, min)
+      : (placeSwitch ? buildMinRowPlace(placeSwitch.platform, placeSwitch.place, min) : null)
     if (slots.length === 0) {
       const tag = min > 0 ? `（连续 ≥${min}h）` : ''
       await bot.sendMessage(chatId, `📍 ${place}${tag}：暂无可约的连续时段`, {
@@ -1823,7 +1833,7 @@ function registerHandlers(bot) {
           const platform = parts[0]
           const place = parts.slice(1).join('|')
           const res = await monitorApi('GET', `/api/place/${encodeURIComponent(platform)}/${encodeURIComponent(place)}`)
-          await sendPlaceView(bot, chatId, { platform, place, slots: res.data?.slots || [], snapshotToken: null, min: 0 })
+          await sendPlaceView(bot, chatId, { platform, place, slots: res.data?.slots || [], snapshotToken: null, min: 0, placeSwitch: { platform, place } })
         } else {
           const res = await monitorApi('GET', `/api/push-snapshot/${encodeURIComponent(payload)}`)
           if (res.status === 404) {
@@ -1870,6 +1880,25 @@ function registerHandlers(bot) {
       return
     }
 
+    // --- 场地视图内切换连续时长阈值（优化 C）：现查该场地并按 min 重合并，视图内直接换档 ---
+    if (data.startsWith('viewminp_')) {
+      const [minStr, platform, ...placeParts] = data.slice('viewminp_'.length).split('|')
+      const place = placeParts.join('|')
+      const min = Number(minStr) || 0
+      await bot.answerCallbackQuery(query.id, { text: min > 0 ? `筛选连续 ≥${min}h` : '显示全部' })
+      try {
+        const res = await monitorApi('GET',
+          `/api/place/${encodeURIComponent(platform)}/${encodeURIComponent(place)}${min > 0 ? `?min=${min}` : ''}`)
+        await sendPlaceView(bot, chatId, {
+          platform, place, slots: res.data?.slots || [], snapshotToken: null, min,
+          placeSwitch: { platform, place }
+        })
+      } catch (e) {
+        await bot.sendMessage(chatId, `❌ 获取场地数据失败：${e.message}`)
+      }
+      return
+    }
+
     // --- 菜单「连续≥Nh」选场地后：按 min 重合并该场地空位（必须排在通用 '|' 分支之前） ---
     if (data.startsWith('minplace|')) {
       const [, minStr, platform, ...rest] = data.split('|')
@@ -1880,7 +1909,8 @@ function registerHandlers(bot) {
         const res = await monitorApi('GET',
           `/api/place/${encodeURIComponent(platform)}/${encodeURIComponent(place)}?min=${min}`)
         await sendPlaceView(bot, chatId, {
-          platform, place, slots: res.data?.slots || [], snapshotToken: null, min
+          platform, place, slots: res.data?.slots || [], snapshotToken: null, min,
+          placeSwitch: { platform, place }
         })
       } catch (e) {
         await bot.sendMessage(chatId, `❌ 获取场地数据失败：${e.message}`)

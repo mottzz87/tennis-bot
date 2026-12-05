@@ -150,6 +150,11 @@ function filterSlotsAuto(data, platformConfig) {
 // 输出带 courts 字段：按拼接先后顺序排列的场地计数序列（如 "4J" / "DC"）。
 // preferredWindows（可选，如 ["7-9","16-18"]）：黄金时段。连续链在黄金时段边界处断开，
 // 使拼接结果尽可能落在某个黄金时段内（如 7-11 → 7-9 + 9-11），不配置时保持原最长链行为。
+// 例外（2026-12-05 优化）：阈值 >= 3h 时不再按黄金时段断链——断开后的碎片大多不足 3h，
+// 会让明明存在的长时段（如 17-22 全空、黄金 19-21）在 ≥3h 视图里凭空消失。
+// 切窗（2026-12-05 优化）：合并结果超过 4h 的长链按时长均分成多个 <= 4h 的窗
+// （如 08-18 的 10h → 4h+3h+3h），每个窗都是可直接预约的一场；窗数同时受阈值约束，
+// 每窗不得低于 minMinutes（冲突时保阈值，单窗可略超 4h）。
 function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
   if (!Array.isArray(slots) || slots.length === 0) return []
 
@@ -171,6 +176,40 @@ function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
       if (!gsMin || !geMin || geMin <= gsMin) return false
       return st >= gsMin && en <= geMin
     })
+  }
+
+  // 合并结果的单窗上限：超过则均分切窗（见函数头注释）
+  const MAX_MERGE_WINDOW_MIN = 240
+  const splitRun = run => {
+    const totalMin = run.reduce((a, s) => a + Number(s.duration || 60), 0)
+    if (totalMin <= MAX_MERGE_WINDOW_MIN) return [run]
+    const n = Math.max(1, Math.min(
+      Math.ceil(totalMin / MAX_MERGE_WINDOW_MIN),
+      Math.floor(totalMin / Math.max(minMinutes, 1))
+    ))
+    if (n <= 1) return [run]
+    const windows = []
+    let cur = []
+    let curMin = 0
+    let doneMin = 0
+    for (let i = 0; i < run.length; i++) {
+      cur.push(run[i])
+      curMin += Number(run[i].duration || 60)
+      if (windows.length < n - 1 && run.length - i - 1 > 0) {
+        const target = (totalMin - doneMin) / (n - windows.length)
+        if (curMin >= target) { windows.push(cur); doneMin += curMin; cur = []; curMin = 0 }
+      }
+    }
+    if (cur.length) windows.push(cur)
+    // 兜底：末窗不足阈值时并回前一窗（格时长不齐时可能发生）
+    if (windows.length > 1) {
+      const lastMin = windows[windows.length - 1].reduce((a, s) => a + Number(s.duration || 60), 0)
+      if (lastMin < minMinutes) {
+        const last = windows.pop()
+        windows[windows.length - 1].push(...last)
+      }
+    }
+    return windows
   }
 
   const buildMerged = run => {
@@ -205,7 +244,7 @@ function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
       .forEach(s => {
         const prev = run[run.length - 1]
         const inside = inGoldenWindow(s)
-        const goldenBreak = prev && curInside !== inside
+        const goldenBreak = prev && minMinutes < 180 && curInside !== inside
         if (prev && (prev.end !== s.start || goldenBreak)) flush()
         if (run.length === 0) curInside = inside
         run.push(s)
@@ -226,7 +265,7 @@ function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
       if (run.length === 1 && totalMin < minMinutes) {
         leftover.push(run[0]) // 单条且不足阈值 → 阶段二尝试跨场地
       } else if (totalMin >= minMinutes) {
-        out.push(buildMerged(run))
+        for (const w of splitRun(run)) out.push(buildMerged(w))
       } else {
         leftover.push(...run) // 罕见：多段但不足阈值 → 退回单条
       }
@@ -244,7 +283,7 @@ function mergeContiguousSlots(slots, minMinutes, preferredWindows) {
   for (const list of looseGroups.values()) {
     chainSorted(list, run => {
       const totalMin = run.reduce((a, s) => a + Number(s.duration || 60), 0)
-      if (totalMin >= minMinutes) out.push(buildMerged(run))
+      if (totalMin >= minMinutes) for (const w of splitRun(run)) out.push(buildMerged(w))
     })
   }
 
