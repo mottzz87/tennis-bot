@@ -925,7 +925,7 @@ async function sendTbList(bot, chatId, matches, foot) {
     const d = new Date(m.start)
     const e = new Date(m.end)
     const wd = '日月火水木金土'[d.getDay()]
-    const btn = `🎈 ${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}） ${fmtTbTime(d, e)}・${m.seats}・${m.hours}h・${m.price}円`
+    const btn = `${shortPlace(m.place)} ${d.getMonth() + 1}.${d.getDate()}（${wd}）${fmtTbTime(d, e)}・${m.seats}・${m.hours}h・${m.price}円`
     // 第一行（用户定）：主催名｜关键词｜场地类型；都提不到时才回退完整题目
     // 头像（用户定）：不发大图——用 Telegram 小尺寸链接预览把主催头像以图标大小贴在文字上方；
     // link_preview_options 需自行 JSON 序列化（库只自动处理 reply_markup 等几个字段）
