@@ -888,19 +888,44 @@ async function quickSchedule(bot, chatId) {
 }
 
 // TennisBear 符合活动列表（数据来自监控机上的 tb-service 接口，静默扫描、点开才看）
-// 展示口径（用户定）：只给日期、时间、场地、金额、主催，纯文本不加图标装饰
+// 展示口径（用户定）：两行一组——第一行题目+主催（文本），第二行按钮（日期时间+场地简写+人数+金额，点开活动页）
 // 服务不可用时兜底：bot 直接跑一轮扫描（apps/tb-service/scan.js），保证按钮可用
-function fmtTbMatches(matches, foot) {
+function shortPlace(name) {
+  const map = {
+    '江戸川区スポーツランド': 'スポーツランド',
+    '水辺のスポーツガーデン': '水辺',
+    'J:COM北市川スポーツパーク': '北市川',
+    'ふなばし三番瀬海浜公園': '三番瀬',
+    '塩浜市民体育館': '塩浜',
+    '菅野終末処理場テニスコート': '菅野',
+    '福栄スポーツ広場テニスコート': '福栄',
+    '塩焼中央公園テニスコート': '塩焼中央',
+    '行徳中央公園テニスコート': '行徳中央'
+  }
+  if (map[name]) return map[name]
+  return String(name || '').replace(/テニスコート$/, '').replace(/公園$/, '')
+}
+
+function buildTbView(matches, foot) {
   const hh = (x) => `${String(x.getHours()).padStart(2, '0')}:${String(x.getMinutes()).padStart(2, '0')}`
-  if (matches.length === 0) return `TennisBear 符合活动\n当前没有符合条件的活动\n${foot}`
-  const lines = matches.slice(0, 12).map(m => {
+  if (matches.length === 0) return { text: `TennisBear 符合活动\n当前没有符合条件的活动\n${foot}` }
+  const list = matches.slice(0, 12)
+  const lines = list.map((m, i) => `${i + 1}. ${m.title}（主催：${m.organizer || '—'}）`)
+  const buttons = list.map((m, i) => {
     const d = new Date(m.start)
     const e = new Date(m.end)
     const wd = '日月火水木金土'[d.getDay()]
-    return `${d.getMonth() + 1}/${d.getDate()}(${wd}) ${hh(d)}-${hh(e)}\n${m.place}\n${m.price}円${m.hours !== 2 ? `（${m.hours}h）` : ''}\n主催：${m.organizer || '—'}\n${m.url}`
+    return [{ text: `${i + 1}｜${d.getMonth() + 1}/${d.getDate()}(${wd}) ${hh(d)}-${hh(e)} ${shortPlace(m.place)} ${m.seats} ${m.price}円${m.hours !== 2 ? ` ${m.hours}h` : ''}`, url: m.url }]
   })
   const more = matches.length > 12 ? `\n…还有 ${matches.length - 12} 场` : ''
-  return `TennisBear 符合活动（共 ${matches.length} 场）\n\n${lines.join('\n\n')}${more}\n\n${foot}`
+  return {
+    text: `TennisBear 符合活动（共 ${matches.length} 场）\n\n${lines.join('\n')}${more}\n\n${foot}`,
+    replyMarkup: { inline_keyboard: buttons }
+  }
+}
+
+async function sendTbView(bot, chatId, view) {
+  await bot.sendMessage(chatId, view.text, view.replyMarkup ? { reply_markup: view.replyMarkup, disable_web_page_preview: true } : { disable_web_page_preview: true })
 }
 
 async function quickTbMatches(bot, chatId) {
@@ -914,7 +939,7 @@ async function quickTbMatches(bot, chatId) {
     const info = st.data || {}
     const asOf = info.lastRunAt ? new Date(info.lastRunAt) : null
     const asOfTxt = asOf ? `${asOf.getMonth() + 1}/${asOf.getDate()} ${hh(asOf)}` : '—'
-    await bot.sendMessage(chatId, fmtTbMatches(matches, `上次扫描 ${asOfTxt}，每 ${info.intervalMinutes || 60} 分钟一轮`), { disable_web_page_preview: true })
+    await sendTbView(bot, chatId, buildTbView(matches, `上次扫描 ${asOfTxt}，每 ${info.intervalMinutes || 60} 分钟一轮`))
   } catch (e) {
     try {
       await bot.sendMessage(chatId, 'TennisBear 扫描服务未就绪，正在实时扫描，稍等…')
@@ -926,7 +951,7 @@ async function quickTbMatches(bot, chatId) {
       const { matches } = JSON.parse(stdout.toString())
       matches.sort((a, b) => a.start.localeCompare(b.start))
       const now = new Date()
-      await bot.sendMessage(chatId, fmtTbMatches(matches, `实时扫描 ${now.getMonth() + 1}/${now.getDate()} ${hh(now)}`), { disable_web_page_preview: true })
+      await sendTbView(bot, chatId, buildTbView(matches, `实时扫描 ${now.getMonth() + 1}/${now.getDate()} ${hh(now)}`))
     } catch (e2) {
       const detail = (e2 && (e2.message || (e2.errors || []).map(x => x.message).join('; '))) || String(e2)
       await bot.sendMessage(chatId, `获取 TennisBear 活动失败: ${detail}`)
