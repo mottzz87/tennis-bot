@@ -2831,9 +2831,58 @@ async function scanPlatform(name, options = {}) {
       return false
     }
     const agedOut = removed.filter(isAgedOut)
-    const realRemoved = removed.filter(r => !isAgedOut(r))
+
+    // 重切块静默（2026-12-06 凌晨实证）：合并口径变化（经典最长合并→prefer 切块、
+    // 或 MERGE_PREFER_HOURS 改值）会把同一批空位切成不同形状，旧形状整批「消失」、
+    // 新形状整批「新增」——01:20 一轮误发 40 条「已被预约」+ 一批假新增推送。
+    // 判据：消失块的每个小时仍被当前空位（同场地同日、不限面）覆盖 → 只是换了
+    // 切法，不是被订走；新增块的每个小时此前已被基线块覆盖 → 不是真新出现。
+    // 只静默通知面：removed 侧不计统计/不触发联动（与 agedOut 同），added 侧仅
+    // 过滤推送名单（持续推送登记与 auto-book 照常）。代价：同场地同小时恰好被
+    // 别的面顶替的真实订走会漏报一次——可接受。
+    const hourRange = (t) => {
+      const m = String(t || '').split('-')
+      if (m.length !== 2) return null
+      const a = parseInt(m[0], 10)
+      const b = parseInt(m[1], 10)
+      return Number.isFinite(a) && Number.isFinite(b) && b > a ? [a, b] : null
+    }
+    const coveredBy = (place, date, range, ranges) => {
+      if (!range) return false
+      for (let h = range[0]; h < range[1]; h++) {
+        if (!ranges.some(([a, b]) => a <= h && h + 1 <= b)) return false
+      }
+      return true
+    }
+    const currentRanges = new Map()
+    for (const s of filtered) {
+      const r = hourRange(s.time)
+      if (!r) continue
+      const k = `${s.place}|${s.date}`
+      if (!currentRanges.has(k)) currentRanges.set(k, [])
+      currentRanges.get(k).push(r)
+    }
+    const isResegmented = (r) => coveredBy(r.place, r.date, hourRange(r.time), currentRanges.get(`${r.place}|${r.date}`) || [])
+    const resegRemoved = removed.filter(r => !isAgedOut(r) && isResegmented(r))
+    const realRemoved = removed.filter(r => !isAgedOut(r) && !isResegmented(r))
     if (agedOut.length > 0) {
       console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${agedOut.length} 个（滑出窗口/已开始，不发减少通知）`)
+    }
+    if (resegRemoved.length > 0) {
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${resegRemoved.length} 个（重切块，空位仍在，不发减少通知）`)
+    }
+    const baselineRanges = new Map()
+    for (const k of st.lastSet) {
+      const [place, , date, time] = k.split('_')
+      const r = hourRange(time)
+      if (!r) continue
+      const key = `${place}|${date}`
+      if (!baselineRanges.has(key)) baselineRanges.set(key, [])
+      baselineRanges.get(key).push(r)
+    }
+    const pushAdded = added.filter(d => !coveredBy(d.place, d.date, hourRange(d.time), baselineRanges.get(`${d.place}|${d.date}`) || []))
+    if (pushAdded.length !== added.length) {
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 新增推送静默 ${added.length - pushAdded.length} 个（重切块，基线已覆盖）`)
     }
 
     core.recordStats('added', added)
@@ -2870,9 +2919,9 @@ async function scanPlatform(name, options = {}) {
       for (const d of added) {
         if (isPersistentPushEligible(d)) armPersistentPush(d, name)
       }
-      if (config.getEffective('NOTIFY_ADDED', name) !== false) {
-        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送新增通知 ${added.length}`)
-        await sendTelegram(added, currentVersion, '', { weekendOnly })
+      if (config.getEffective('NOTIFY_ADDED', name) !== false && pushAdded.length > 0) {
+        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送新增通知 ${pushAdded.length}`)
+        await sendTelegram(pushAdded, currentVersion, '', { weekendOnly })
       }
       await autoBookPlatform(name, added, platformConfig, trace)
     }
