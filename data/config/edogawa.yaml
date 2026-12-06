@@ -14,6 +14,10 @@ COURT_NUM_FILTER: []   # 只推送指定场地编号的球场；空 = 全部
 GOLDEN_TIME_FILTER:    # 黄金时段（扫描时优先合并这些时段）
   - 19-21
 
+# ===== 新增推送平日窗口（自动 ✨ 有新场地 只推这些时段；周末/祝日恒推）=====
+ADDED_PUSH_WEEKDAY_FROM: "17:00"  # 平日只推开始时间不早于此时刻的场次（含 17:00）
+ADDED_PUSH_WEEKDAY_TO: "21:00"    # 平日只推开始时间不晚于此时刻的场次（含 21:00）；改窗口：/set edogawa:ADDED_PUSH_WEEKDAY_TO 22:00
+
 # ===== 自动预约（配合 global.AUTO_BOOK: true 使用）=====
 AUTO_TIME_FILTER: []      # 自动预约只约该时间区间
 AUTO_WEEKDAY_FILTER: []   # 自动预约只约这些星期
@@ -77,12 +81,12 @@ SCAN_DAYS: 30            # 固定窗口天数（仅 SCAN_UNTIL_NEXT_MONTH_END �
                          # 站点单次 SearchCondition 最多查 1ヶ月（约30天），窗口更大时代码自动拆成多个周期查询
 MIN_CONTINUOUS_HOURS: 2  # 相邻时段合并成连续段的最短小时数
 SEARCH_MODE: hour        # 扫描/合并模式（按小时）
-INTERVAL: 220           # 本平台扫描间隔（秒），覆盖 global.INTERVAL。
-                        # 语义为「完成锚定」：下一轮 = 本轮结束 + 220s + 全局 JITTER（0~45s）。
-                        # 单次全量扫描约 2 分 20 秒（2026-12-06 实测），故实际周期约 6 分钟、
-                        # 空转约 3 分 40 秒起。建议区间 180~300。
+INTERVAL: 20            # 本平台扫描间隔（秒），覆盖 global.INTERVAL。
+                        # 语义为「完成锚定」：下一轮 = 本轮结束 + 20s + 全局 JITTER（0~45s）。
+                        # 单次全量扫描约 2 分 20 秒（2026-12-06 实测），故实际周期
+                        # ≈ 2 分 20 秒 + 20~65 秒 ≈ 3 分钟一轮。
                         # 注意：服务器 yaml 为准——上线时需同步改服务器 edogawa.yaml
-                        # 或经 /api/config/set 落值 220 并验证生效。
+                        # 或经 /api/config/set 落值 20 并验证生效。
 
 # ===== 预约 =====
 BOOK_DURATION: 60          # 预约时长（分钟）

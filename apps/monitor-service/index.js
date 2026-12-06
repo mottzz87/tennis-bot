@@ -501,27 +501,58 @@ function isPersistentPushEligible(d) {
 }
 
 // ========================
-// 自动新增推送的平台时段分流（用户 2026-12-06 晚定）
+// 自动新增推送的平台时段分流（用户 2026-12-06 晚定；平日窗口同日晚改配置控制）
 // ========================
 // 自动 ✨ 推送太吵、太分散注意力：只推他真会订的时段，其余场次静默——
 // 只是不发消息，基线/候选池/指定名单同步/联动同步/统计等内部状态照常处理
 // （静默场次仍可经 /run 即时全量推送与候选池被看到）。
-//   江户川：周末/祝日全推；平日只推开始时间 17:00–21:00（含两端）
-//   市川：周末/祝日全推；平日只推开始时间 11:00 之前（下午没空，上午偶尔可）
-// 时间一律按开始时间判定（与持续推送平日 19 点规则同口径）。与持续推送
-// 覆盖（周末/祝日 + 平日 19 点）是两套口径，互不影响、不要统一。
-// 未列出的平台默认全推；开始时间解析不出时不静默（宁推勿漏）。
+// 平日窗口按开始时间判定（与持续推送平日 19 点规则同口径），由平台配置控制：
+//   ADDED_PUSH_WEEKDAY_FROM   开始时间下限（含），如 "17:00"
+//   ADDED_PUSH_WEEKDAY_TO     开始时间上限（含），如 "21:00"
+//   ADDED_PUSH_WEEKDAY_BEFORE 开始时间须早于该时刻（不含），如 "11:00"
+// 三键逐键生效：平台没配的键回落到下面的内置默认（与最初写死的口径一字不差），
+// 三键全不配且无内置默认的平台 = 平日全推。值写 "H:MM" 或直接写分钟数都行；
+// 解析不出的值按未配置处理（回落默认，不因写错一个值就全静默）。
+// 内置默认：江户川 17:00–21:00（含两端）；市川 11:00 之前（下午没空，上午偶尔可）。
+// 与持续推送覆盖（周末/祝日 + 平日 19 点）是两套口径，互不影响、不要统一。
+// 周末/祝日恒全推；开始时间解析不出时不静默（宁推勿漏）。
 function getSlotStartMinutes(d) {
   const raw = String(d?.start ?? String(d?.time || '').split(/[～~\-]/)[0] ?? '')
   const m = raw.match(/(\d{1,2})(?::(\d{2}))?/)
   return m ? Number(m[1]) * 60 + Number(m[2] || 0) : null
 }
+const ADDED_PUSH_WEEKDAY_DEFAULTS = {
+  edogawa: { from: 17 * 60, to: 21 * 60 },
+  ichikawa: { before: 11 * 60 }
+}
+// 配置里的时刻值 → 当天分钟数："H:MM"/"H" 字符串或分钟数数字；解析不出返回 null
+function parseClockToMinutes(v) {
+  if (v == null || v === '') return null
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  const m = String(v).match(/(\d{1,2})(?::(\d{2}))?/)
+  return m ? Number(m[1]) * 60 + Number(m[2] || 0) : null
+}
+// 平台平日窗口：逐键读 config.getEffective，缺键/坏值回落内置默认
+function getAddedPushWeekdayWindow(platform) {
+  const dflt = ADDED_PUSH_WEEKDAY_DEFAULTS[platform] || {}
+  const pick = (key, fallback) => {
+    const v = parseClockToMinutes(config.getEffective(key, platform))
+    return v != null ? v : (fallback ?? null)
+  }
+  return {
+    from: pick('ADDED_PUSH_WEEKDAY_FROM', dflt.from),
+    to: pick('ADDED_PUSH_WEEKDAY_TO', dflt.to),
+    before: pick('ADDED_PUSH_WEEKDAY_BEFORE', dflt.before)
+  }
+}
 function isAddedPushAllowed(d) {
   if (isWeekendOrHoliday(d)) return true
   const start = getSlotStartMinutes(d)
   if (start == null) return true
-  if (d.platform === 'edogawa') return start >= 17 * 60 && start <= 21 * 60
-  if (d.platform === 'ichikawa') return start < 11 * 60
+  const w = getAddedPushWeekdayWindow(d.platform)
+  if (w.from != null && start < w.from) return false
+  if (w.to != null && start > w.to) return false
+  if (w.before != null && start >= w.before) return false
   return true
 }
 // 新增推送名单分流：pushable 进 ✨ 推送，silenced 只记日志不发消息

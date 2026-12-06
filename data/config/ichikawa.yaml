@@ -11,6 +11,9 @@ COURT_NUM_FILTER: []   # 只推送指定场地编号的球场；空 = 全部
 SKIP_COURT_CONTAINS:   # 场地名包含这些关键词的跳过
   - 塩焼中央
 
+# ===== 新增推送平日窗口（自动 ✨ 有新场地 只推这些时段；周末/祝日恒推）=====
+ADDED_PUSH_WEEKDAY_BEFORE: "11:00"  # 平日只推开始时间早于此时刻的场次（不含 11:00）；改窗口：/set ichikawa:ADDED_PUSH_WEEKDAY_BEFORE 10:00
+
 # ===== 自动预约（配合 global.AUTO_BOOK: true 使用）=====
 AUTO_TIME_FILTER: []      # 自动预约只约该时间区间
 AUTO_WEEKDAY_FILTER:      # 自动预约只约这些星期
