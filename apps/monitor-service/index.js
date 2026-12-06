@@ -2149,6 +2149,49 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
   return sentCount
 }
 
+// 申込期間外汇总文案（用户 2026-12-06 补定）：逐条静默之外，每轮另发一条
+// 汇总，提醒旧推送里的按钮已失效。按日期分组计数：单日一行；多日逐行列出、
+// 末行给总数。日期呈现与 formatSlotText 一致（MM.DD（周X））。
+function buildPeriodClosedSummary(slots) {
+  const byDate = new Map()
+  for (const d of slots || []) {
+    if (!d || !d.date) continue
+    byDate.set(d.date, (byDate.get(d.date) || 0) + 1)
+  }
+  const dates = [...byDate.keys()].sort()
+  if (dates.length === 0) return ''
+  const lines = dates.map(date => {
+    const label = formatDateDisplayFromIso(date) || date
+    return `🕐 ${label}预约已过期（申込期間外），${byDate.get(date)} 个空位已失效`
+  })
+  if (dates.length > 1) {
+    const total = dates.reduce((sum, date) => sum + byDate.get(date), 0)
+    lines.push(`共 ${total} 个空位已失效`)
+  }
+  return lines.join('\n')
+}
+
+// 汇总发送：与 sendRemovedTelegram 相同的 bot/chat 路由；同平台只发一条。
+// 发送失败只记一行日志，不影响扫描主流程。
+async function sendPeriodClosedSummary(data) {
+  const grouped = groupSlotsByPlatform(data)
+  for (const [platform, slots] of grouped) {
+    const botInstance = getBotForPlatform(platform)
+    const chatId = getPlatformChatId(platform)
+    if (!botInstance || !chatId) {
+      console.log(`[通知] ${platform} 未配置 Bot Token 或 Chat ID，跳过`)
+      continue
+    }
+    const msg = buildPeriodClosedSummary(slots)
+    if (!msg) continue
+    try {
+      await botInstance.sendMessage(chatId, msg)
+    } catch (e) {
+      console.log(`[通知] ${platform} 申込期間外汇总发送失败: ${e.message}`)
+    }
+  }
+}
+
 async function sendRemovedTelegram(data, options = {}) {
   const { weekendOnly = false } = options
   const grouped = groupSlotsByPlatform(data)
@@ -2968,6 +3011,12 @@ async function scanPlatform(name, options = {}) {
     for (const r of removed) removePersistentPushByUid(r.uid)
     if (notifyRemoved.length > 0 && !silent && config.getEffective('NOTIFY_REMOVED', name) !== false) {
       await sendRemovedTelegram(notifyRemoved, { weekendOnly })
+    }
+    // 申込期間外汇总（用户 2026-12-06 补定）：逐条静默之外每轮补发一条汇总，
+    // 提醒旧推送按钮已失效。不套 weekendOnly / NOTIFY_REMOVED（它不是逐条
+    // 减少通知）；静默重扫仍不发（#55 推送面全跳过）。
+    if (periodClosedRemoved.length > 0 && !silent) {
+      await sendPeriodClosedSummary(periodClosedRemoved)
     }
   } catch (e) {
     console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 扫描失败:`, e.message)
