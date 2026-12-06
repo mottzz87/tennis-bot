@@ -2718,6 +2718,14 @@ async function scanPlatform(name, options = {}) {
     // 同批连续失败达 3 轮的区域由适配器报 chronicNew（每条 streak 只报一次），
     // 这里发一条 Telegram 提醒（怀疑官网结构变化、需人工看），不逐轮发。
     const batchReport = adapter.lastBatchReport || null
+    // 申込期間外设施日（本轮 adapter 从按天页模型明确标记的「－」——该设施
+    // 该日 cell 全为 Status 'time-over'）：下方消失分类用。lastClosedDays
+    // 为 null/缺失（无此能力的平台、本轮未扫）时集合为空，消失一律照常
+    // 按「已被预约」处理，绝不从消失本身推断申请期结束。
+    const closedDaySet = new Set(
+      (Array.isArray(adapter.lastClosedDays) ? adapter.lastClosedDays : [])
+        .map(cd => `${cd.place}|${cd.date}`)
+    )
     let holePairs = null
     if (batchReport && Array.isArray(batchReport.holes) && batchReport.holes.length > 0) {
       holePairs = new Set()
@@ -2885,6 +2893,20 @@ async function scanPlatform(name, options = {}) {
     if (resegRemoved.length > 0) {
       console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${resegRemoved.length} 个（重切块，空位仍在，不发减少通知）`)
     }
+    // 申込期間外静默（2026-12-06 实证）：申请期结束时官网把整日关成「－」，
+    // 该设施日的空位整批消失（15:00 关 12/7 → 15:06 一轮误发 17 条「已被
+    // 预约」）。只有本轮 adapter 明确标记的设施日才归此类：不发减少通知、
+    // 记一行静默日志。这类消失是真消失——removed 统计与联动同步（#56）
+    // 仍按 realRemoved 全量处理，持续推送注销也仍走 removed 全量。
+    const periodClosedRemoved = closedDaySet.size > 0
+      ? realRemoved.filter(r => closedDaySet.has(`${r.place}|${r.date}`))
+      : []
+    const notifyRemoved = periodClosedRemoved.length > 0
+      ? realRemoved.filter(r => !closedDaySet.has(`${r.place}|${r.date}`))
+      : realRemoved
+    if (periodClosedRemoved.length > 0) {
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${periodClosedRemoved.length} 个（申込期間外，不发减少通知）`)
+    }
     const baselineRanges = new Map()
     for (const k of st.lastSet) {
       const [place, , date, time] = k.split('_')
@@ -2944,8 +2966,8 @@ async function scanPlatform(name, options = {}) {
 
     // 空位消失即注销持续推送（静默模式只注销登记、不发减少通知）
     for (const r of removed) removePersistentPushByUid(r.uid)
-    if (realRemoved.length > 0 && !silent && config.getEffective('NOTIFY_REMOVED', name) !== false) {
-      await sendRemovedTelegram(realRemoved, { weekendOnly })
+    if (notifyRemoved.length > 0 && !silent && config.getEffective('NOTIFY_REMOVED', name) !== false) {
+      await sendRemovedTelegram(notifyRemoved, { weekendOnly })
     }
   } catch (e) {
     console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 扫描失败:`, e.message)

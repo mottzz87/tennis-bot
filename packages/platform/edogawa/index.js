@@ -18,6 +18,7 @@ const {
   navigateToMonth,
   queryMonth,
   collectSomeCells,
+  collectClosedDays,
   buildNextPayload,
   parseTimePage,
   todayJst,
@@ -62,6 +63,10 @@ class EdogawaAdapter {
     // 扫描期间只读不写（两分片并发安全），统一在 _scan 的 allSettled 之后归约写入。
     this._batchStreaks = new Map()   // batchKey -> { count, alerted }
     this.lastBatchReport = { holes: [], chronicNew: [] }
+    // 最近一次成功扫描的申込期間外设施日 [{place, date}]（按天页「－」，
+    // 即该设施该日 cell 全为 Status 'time-over'）；null = 本轮无信息
+    // （未扫/扫描失败），monitor 据此区分消失原因，绝不推断。见 _scan。
+    this.lastClosedDays = null
   }
 
   get name() {
@@ -70,6 +75,7 @@ class EdogawaAdapter {
 
   async fetchSlots(platformConfig, options = {}) {
     this.lastBatchReport = { holes: [], chronicNew: [] }
+    this.lastClosedDays = null
     if (!this._baseUrl) {
       console.log('[edogawa] BASE_URL 未配置，跳过')
       return []
@@ -101,6 +107,7 @@ class EdogawaAdapter {
       console.log(`[edogawa] 扫描失败: ${e.message}`)
       this.rawCells = []
       this.lastBatchReport = { holes: [], chronicNew: [] }
+      this.lastClosedDays = null
       throw e
     }
   }
@@ -171,6 +178,22 @@ class EdogawaAdapter {
       }
       this.lastBatchReport = { holes, chronicNew }
     }
+    // 申込期間外设施日归约（两分片合并去重）：与 streak 同点写入，保证任一
+    // 成功扫描（含定向/周末限定轮）落定后 lastClosedDays 都是本轮口径；
+    // 失败轮在 fetchSlots 的 catch 里已重置为 null。
+    {
+      const seenClosed = new Set()
+      const closedDays = []
+      for (const part of parts) {
+        for (const cd of part.closedDays || []) {
+          const k = `${cd.place}|${cd.date}`
+          if (seenClosed.has(k)) continue
+          seenClosed.add(k)
+          closedDays.push(cd)
+        }
+      }
+      this.lastClosedDays = closedDays
+    }
     // 定向扫描无匹配期：各分片 periodCount 均为 0，与单 session 时一样直接返回 []
     if (parts.every(p => p.periodCount === 0)) return []
     const slots = parts.flatMap(p => p.slots)
@@ -227,8 +250,18 @@ class EdogawaAdapter {
     let someTotal = 0
     const batchResults = []
     const failedBatches = []   // { period, batch, index, br }，主轮失败批次，待补跑判定
+    const closedDayMap = new Map()   // place|date -> {place, date}，本 session 各期申込期間外设施日
     for (const p of periodsToScan) {
       const month = await queryMonth(req, formFields, token3, p.startDate, p.displayTerm, { throwOnError: true })
+      // 申込期間外（「－」）从同一份模型提取，与 some cell 收集互不影响；
+      // 周末限定轮也用全量模型判（平日 cell 不进 Next 不影响按天状态）。
+      // 提取不可用时按无信息处理（本期不产生关闭日），绝不拖垮扫描本身——
+      // 与「拿不到按天状态就照常处理」的口径一致。
+      if (typeof collectClosedDays === 'function') {
+        for (const cd of collectClosedDays(month)) {
+          closedDayMap.set(`${cd.place}|${cd.date}`, cd)
+        }
+      }
       let cells = collectSomeCells(month, p.startDate, p.endDate)
       // 周末限定（放号日 11:30–12:30，monitor 传入）：在适配器层就把平日 cell 剔掉，
       // 平日 some 格根本不进 Next 批次——省的是真实请求量，不是扫回来再过滤。
@@ -299,7 +332,7 @@ class EdogawaAdapter {
         }
       }
     }
-    return { slots, someTotal, selectedCount: selected.length, periodCount: periodsToScan.length, batchResults }
+    return { slots, someTotal, selectedCount: selected.length, periodCount: periodsToScan.length, batchResults, closedDays: [...closedDayMap.values()] }
   }
 
   // 单批执行：buildNextPayload → POST Next → 校验 Result → GET 时间页 → parseTimePage。

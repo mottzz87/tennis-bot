@@ -229,6 +229,35 @@ function collectSomeCells(month, startDate, endDate) {
   return out
 }
 
+// 收集申込期間外（按天页「－」）的设施日：底层标志是 SearchCondition 模型里
+// cell 的 Status 字段——官网前端模板把 Status='time-over' 渲染成 minus 图标
+// （即「－」；some=△、full=×、lot=抽選、closed=休館日）。2026-12-06 实测：
+// 官网 15:00 把 12/7 全天关成「－」，3 个设施 12/7 的每个 cell 都是 time-over；
+// 30 天窗口内 time-over 只有「整日全是」或「完全没有」两种形态（无混合）。
+// 只认整日全关，避免把普通满场误判成申请期结束。
+// 数据来自 queryMonth 已拉取的 SearchCondition 模型，不新增请求。
+function collectClosedDays(month) {
+  const byKey = new Map()
+  for (const d of month || []) {
+    const place = d.FacilityName
+    if (!place) continue
+    for (const r of d.Rows || []) {
+      for (const c of r.Cells || []) {
+        if (!c.UseDate) continue
+        const date = String(c.UseDate).slice(0, 10)
+        const key = `${place}|${date}`
+        let e = byKey.get(key)
+        if (!e) { e = { place, date, total: 0, closed: 0 }; byKey.set(key, e) }
+        e.total++
+        if (c.Status === 'time-over') e.closed++
+      }
+    }
+  }
+  return [...byKey.values()]
+    .filter(e => e.total > 0 && e.closed === e.total)
+    .map(({ place, date }) => ({ place, date }))
+}
+
 // 面名是否网球场：
 //   - 面名带「テニス」→ 网球（混合设施如西葛西/スポーツランド/水辺的网球面都带）
 //   - 面名带其它球类关键词 → 非网球（フットサル/バスケット/野球/ソフトボール等）
@@ -376,6 +405,7 @@ module.exports = {
   extractInputs,
   decodeEntities,
   collectSomeCells,
+  collectClosedDays,
   isTennisCourt,
   buildNextPayload,
   parseTimePage,
