@@ -2890,17 +2890,15 @@ async function scanPlatform(name, options = {}) {
     // 申込期間外静默（2026-12-06 实证）：申请期结束时官网把整日关成「－」，
     // 该设施日的空位整批消失（15:00 关 12/7 → 15:06 一轮误发 17 条「已被
     // 预约」）。只有本轮 adapter 明确标记的设施日才归此类：不发减少通知、
-    // 记一行静默日志。这类消失是真消失——removed 统计与联动同步（#56）
-    // 仍按 realRemoved 全量处理，持续推送注销也仍走 removed 全量。
+    // 也不留日志，直接扔掉（用户 2026-12-07 定）；对外只走每轮一条的 🕐
+    // 汇总。这类消失是真消失——removed 统计与联动同步（#56）仍按
+    // realRemoved 全量处理，持续推送注销也仍走 removed 全量。
     const periodClosedRemoved = closedDaySet.size > 0
       ? realRemoved.filter(r => closedDaySet.has(`${r.place}|${r.date}`))
       : []
     const notifyRemoved = periodClosedRemoved.length > 0
       ? realRemoved.filter(r => !closedDaySet.has(`${r.place}|${r.date}`))
       : realRemoved
-    if (periodClosedRemoved.length > 0) {
-      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${periodClosedRemoved.length} 个（申込期間外，不发减少通知）：${formatSilencedSlotNames(periodClosedRemoved, 5)}`)
-    }
     // 减少通知只报「实际推给用户过」的场次（用户 2026-12-06 晚定）：从未推过
     // 的场次消失时同样静默。申込期間外已在上面先行分类摘出、走自己的汇总，
     // 本过滤只作用于 notifyRemoved，两条路径互不影响。
