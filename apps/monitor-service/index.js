@@ -2149,26 +2149,19 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
   return sentCount
 }
 
-// 申込期間外汇总文案（用户 2026-12-06 补定）：逐条静默之外，每轮另发一条
-// 汇总，提醒旧推送里的按钮已失效。按日期分组计数：单日一行；多日逐行列出、
-// 末行给总数。日期呈现与 formatSlotText 一致（MM.DD（周X））。
+// 申込期間外汇总文案（用户 2026-12-06 补定，同日改短定版）：逐条静默之外，
+// 每轮另发一条汇总，提醒旧推送里的按钮已失效。按日期去重升序：单日一行、
+// 带星期（MM.DD（周X），与 formatSlotText 一致）；多日并在一行——日期只写
+// MM.DD、以「、」连接、不带星期。不带空位计数、不带总数行。
 function buildPeriodClosedSummary(slots) {
-  const byDate = new Map()
-  for (const d of slots || []) {
-    if (!d || !d.date) continue
-    byDate.set(d.date, (byDate.get(d.date) || 0) + 1)
-  }
-  const dates = [...byDate.keys()].sort()
+  const dates = [...new Set((slots || []).filter(d => d && d.date).map(d => d.date))].sort()
   if (dates.length === 0) return ''
-  const lines = dates.map(date => {
-    const label = formatDateDisplayFromIso(date) || date
-    return `🕐 ${label}预约已过期（申込期間外），${byDate.get(date)} 个空位已失效`
-  })
-  if (dates.length > 1) {
-    const total = dates.reduce((sum, date) => sum + byDate.get(date), 0)
-    lines.push(`共 ${total} 个空位已失效`)
+  if (dates.length === 1) {
+    const label = formatDateDisplayFromIso(dates[0]) || dates[0]
+    return `🕐 ${label}预约已过期（申込期間外）`
   }
-  return lines.join('\n')
+  const mmdd = dates.map(date => date.slice(5).replace('-', '.'))
+  return `🕐 ${mmdd.join('、')} 预约已过期（申込期間外）`
 }
 
 // 汇总发送：与 sendRemovedTelegram 相同的 bot/chat 路由；同平台只发一条。
