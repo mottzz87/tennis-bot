@@ -126,7 +126,6 @@ for (const name of config.getPlatformNames()) {
     autoBooking: false,   // 本平台 auto-book 进行中 → 只暂停本平台
     paused: false,        // 本平台暂停
     nextRunAt: null,
-    lastCycleStartAt: null, // 上一轮扫描周期的启动时间（周期起点调度用）
     rawCells: [],         // 本平台最近一次扫描合并前的原始小时格（按需重合并用）
     lastFullScanAt: 0,    // 最近一次「全量」扫描完成（合并落盘）的时刻（放号日 11:30 前刷基线判定用；周末限定扫描不算）
     lastSet: new Set(),   // 只含本平台的 uid（diff 基线）
@@ -318,9 +317,11 @@ function getEffectiveInterval() {
  * 每平台独立 scheduler：递归 setTimeout（非 setInterval），同平台绝不重叠。
  * await scanPlatform → finally → schedulePlatform，扫描变慢也不会堆积任务。
  *
- * INTERVAL 语义 = 目标启动间隔（周期起点），不是扫描结束后额外等待时间：
- *   下一轮启动时间 = 本轮启动时间 + INTERVAL + 随机抖动；
- *   若扫描耗时超过周期，则结束即立即重启（不堆积、不排队），实际频率始终有下限。
+ * INTERVAL 语义 = 扫描完成后的等待间隔（完成锚定，2026-12-06 晚改定）：
+ *   下一轮启动时间 = 本轮结束时间 + INTERVAL + 随机抖动
+ *   （schedulePlatform 在每轮扫描收尾时调用，调用时刻即本轮结束）。
+ * 此前为启动锚定（本轮启动 + INTERVAL + 抖动）：江户川一轮约 2 分 20 秒、
+ * INTERVAL 240 时实际空转只剩约 2 分钟；改后空转回到完整的 INTERVAL。
  *
  * 不在这里打印心跳日志（每轮都打会刷屏），下次启动时间通过 /api/status.nextRunAt 查看。
  */
@@ -332,10 +333,9 @@ function schedulePlatform(name) {
   const jitter = Math.floor(Math.random() * (jitterMaxMs + 1))
   const periodMs = baseMs + jitter
   const now = Date.now()
-  st.nextRunAt = Math.max((st.lastCycleStartAt || now) + periodMs, now)
+  st.nextRunAt = now + periodMs
   st.timer = setTimeout(() => {
     st.timer = null
-    st.lastCycleStartAt = Date.now()
     // 放号日静默窗口（11:45–12:10）：不启动新的常规扫描，只重新排期（不打断已在跑的扫描）
     if (isReleaseQuietWindow()) {
       if (!st.paused && !st.timer) schedulePlatform(name)
