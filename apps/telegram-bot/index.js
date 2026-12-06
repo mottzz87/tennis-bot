@@ -518,12 +518,13 @@ async function quickStatus(bot, chatId) {
 // - 每条预订一行全宽按钮，标签沿用 PR #42 构成但去掉铃铛图标（场馆
 //   emoji + 短名 + 面 + 完整日期 + 起止时间），不带金额（💰）与时长；
 //   全宽保证日期时间不被截断。
-// - 行本身就是取消入口：江户川条目回调 cancel_site_（PR #48 行级变身：
-//   只改键盘，被点行原位换成 [确认取消][返回] → 取消中反馈 → 成功删行
-//   并刷新计数/失败恢复原行 + alert）；市川条目回调 cancel_na_，点按只
-//   弹「市川的预约无法在线取消」提示，绝不走江户川取消流。原 try_del_
-//   （删除本地记录）与独立 🚫 取消行、组间分隔行一并取消，本视图不再
-//   产生 try_del_ / noop_sep。
+// - 行本身就是取消入口：江户川/市川条目回调 cancel_site_（PR #48 行级
+//   变身：只改键盘，被点行原位换成 [确认取消][返回] → 取消中反馈 →
+//   成功删行并刷新计数/失败恢复原行 + alert）。市川原为 cancel_na_
+//   占位（PR #47，只弹「无法在线取消」），市川官网取消上线后改走同一
+//   条真取消流；历史消息上的 cancel_na_ 旧按钮在回调侧一并接入。
+//   原 try_del_（删除本地记录）与独立 🚫 取消行、组间分隔行一并取消，
+//   本视图不再产生 try_del_ / noop_sep。
 // - 条目多时按 Telegram 按钮上限截断（一行一条 = 一条一个按钮），
 //   被截条数在正文注明。
 // - PR #57：江户川拼接场次在展示层合并回预订时的形态（booked-merge.js：
@@ -553,20 +554,18 @@ function formatRecordButtonLabel(d, platformConfig) {
   return `${meta.emoji || '🎾'} ${placeShort} ${court} · ${date} ${t}`
 }
 
-// 组装按钮：一行一条全宽按钮，行本身即取消入口——江户川走 cancel_site_
-// （官网真取消确认流），市川走 cancel_na_（点按只弹无法在线取消提示）。
-// 一条一个按钮，按钮总数逼近 Telegram 上限（96）时截断，被截条数由
-// 调用方在正文说明。
+// 组装按钮：一行一条全宽按钮，行本身即取消入口——江户川/市川都走
+// cancel_site_（官网真取消确认流）。一条一个按钮，按钮总数逼近
+// Telegram 上限（96）时截断，被截条数由调用方在正文说明。
 async function buildFutureBookedButtons(list) {
   const rows = []
   let included = 0
   for (const d of list) {
     if (included >= 96) break
     const pc = await getPlatformConfig(d.platform)
-    const isEdo = d.platform === 'edogawa'
     rows.push([{
       text: formatRecordButtonLabel(d, pc),
-      callback_data: isEdo ? `cancel_site_${slotToken(d.ucode)}` : `cancel_na_${slotToken(d.ucode)}`
+      callback_data: `cancel_site_${slotToken(d.ucode)}`
     }])
     included++
   }
@@ -588,7 +587,7 @@ async function buildFutureBookedView(limit = Infinity, notice = '') {
   const { buttons, included } = await buildFutureBookedButtons(list)
   const notes = []
   if (notice) notes.push(notice)
-  notes.push('点江户川的行即可「🚫 取消预约」（官网真取消）；市川的预约无法在线取消')
+  notes.push('点记录行即可「🚫 取消预约」（官网真取消）')
   if (included < list.length) notes.push(`…另有 ${list.length - included} 条未显示`)
   const text = `📚 预约记录（未来 ${included}/${display.length} 条）\n━━━━━━━━━━━━━━\n${notes.join('\n')}`
   return { text, buttons, included, total: display.length }
@@ -786,10 +785,9 @@ function isRecordsListRows(rows) {
 
 // 单条记录的行按钮（与 buildFutureBookedButtons 同口径）：行恢复时重建用。
 function buildRecordRowButton(record, platformConfig) {
-  const isEdo = record.platform === 'edogawa'
   return {
     text: formatRecordButtonLabel(record, platformConfig),
-    callback_data: isEdo ? `cancel_site_${slotToken(record.ucode)}` : `cancel_na_${slotToken(record.ucode)}`
+    callback_data: `cancel_site_${slotToken(record.ucode)}`
   }
 }
 
@@ -2076,16 +2074,12 @@ function registerHandlers(bot) {
       return
     }
   
-    // --- 市川预约行（PR #47）：不支持在线取消，点按如实弹窗提示 ---
-    // 绝不静默无反应，更不走江户川的 cancel_site_ 取消流。
-    if (data.startsWith('cancel_na_')) {
-      await bot.answerCallbackQuery(query.id, { text: '⚠️ 市川的预约无法在线取消', show_alert: true })
-      return
-    }
-
-    // --- 官网真取消（江户川）：行级变身（PR #48 定版，只改键盘） ---
-    if (data.startsWith('cancel_site_')) {
-      const token = data.replace('cancel_site_', '')
+    // --- 官网真取消（江户川/市川）：行级变身（PR #48 定版，只改键盘） ---
+    // cancel_na_ 是市川旧版「无法在线取消」占位按钮（PR #47）：市川官网
+    // 取消上线后，历史消息上的旧按钮一并接入同一条真取消流（token 口径
+    // 相同；行级变身按原始 callback_data 匹配被点行，不受前缀影响）。
+    if (data.startsWith('cancel_site_') || data.startsWith('cancel_na_')) {
+      const token = data.replace(/^cancel_(site|na)_/, '')
       let answered = false
       const answer = async (opts) => {
         if (answered) return
@@ -2100,8 +2094,8 @@ function registerHandlers(bot) {
           await answer({ text: '⚠️ 该预约已不在未来列表中（可能已开始或已取消）', show_alert: true })
           return
         }
-        if (record.platform !== 'edogawa') {
-          await answer({ text: '⚠️ 仅江户川预约支持在线取消', show_alert: true })
+        if (record.platform !== 'edogawa' && record.platform !== 'ichikawa') {
+          await answer({ text: '⚠️ 该平台预约不支持在线取消', show_alert: true })
           return
         }
         // PR #57：合并行换成展示记录——标签/时段/Tennis Bear 判定都按合并
