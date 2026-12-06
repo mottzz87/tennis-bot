@@ -63,9 +63,10 @@ function createManualRunStatusRegistry({ finalize, failsafeMs = 30 * 60 * 1000 }
   }
 
   /**
-   * 回报一个平台的手动扫描真正执行完毕。
-   * outcome: 'results'（有推送结果）| 'empty'（无结果）| 'error'（扫描抛错/无法执行）
-   * 排队（pendingManual）的扫描在真正执行完后才回报，排队本身不算完成。
+   * 回报一个平台的手动 /run 真正执行完毕。
+   * outcome: 'results'（有推送结果）| 'empty'（无结果）| 'error'（执行抛错/无法执行）
+   * /run 已改为即时推送（2026-12-06 晚）：各平台在推送完后立即回报，
+   * 全组回报齐了才收尾状态消息。
    */
   async function complete(group, platformName, outcome) {
     if (!group || group.finalized) return

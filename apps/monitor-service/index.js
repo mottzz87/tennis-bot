@@ -9,7 +9,7 @@
  *
  * HTTP API:
  *   GET  /api/status
- *   POST /api/run           body: { platforms?: string[], statusMessage?: { chatId, messageId }, silent?: boolean }（省略 platforms 则全平台扫描；silent=true 为订后静默重扫，零推送）
+ *   POST /api/run           body: { platforms?: string[], statusMessage?: { chatId, messageId }, silent?: boolean }（省略 platforms 则全平台；即时推送当前空位、不重扫；silent=true 为订后静默重扫，零推送）
  *   POST /api/pause
  *   POST /api/resume
  *   GET  /api/places
@@ -62,7 +62,6 @@ const {
 const { createTransitionTracker, formatDurationShort } = require('@tennis-bot/utils/log-timestamp')
 const { fetchBearDayBlocks } = require('./tennisbear')
 const { createManualRunStatusRegistry } = require('./manual-run-status')
-const { createDeferredRunStore } = require('./run-guard')
 const { createSilentRescanTracker } = require('./silent-rescan')
 const { createLinkedSyncGate, isLinkedSyncBlocked, requestLinkedSync } = require('./linked-sync')
 const { notifyBookingConfigReload } = require('./booking-notify')
@@ -87,9 +86,6 @@ const releaseTargetStore = new ReleaseTargetStore({ dir: DATA_DIR })
 
 // 窗口前同步清理的缺席计数（PR #52）：内存态，重启清零（安全方向）
 const designatedAbsenceTracker = new DesignatedAbsenceTracker()
-
-// /run 忙碌排队登记（PR #54）：全局只保留一个待执行手动扫描，排空后自动开扫
-const deferredRunStore = createDeferredRunStore()
 
 // 订后静默重扫登记（PR #55）：每平台至多排一个，短时多次预约合并
 const silentRescanTracker = createSilentRescanTracker()
@@ -130,8 +126,6 @@ for (const name of config.getPlatformNames()) {
     autoBooking: false,   // 本平台 auto-book 进行中 → 只暂停本平台
     paused: false,        // 本平台暂停
     nextRunAt: null,
-    pendingManual: false, // 手动全量扫描请求在任务进行中时排队，结束后立即执行
-    pendingManualOptions: null, // 排队中的手动扫描参数（如 { releaseReminder: true }）
     lastCycleStartAt: null, // 上一轮扫描周期的启动时间（周期起点调度用）
     rawCells: [],         // 本平台最近一次扫描合并前的原始小时格（按需重合并用）
     lastFullScanAt: 0,    // 最近一次「全量」扫描完成（合并落盘）的时刻（放号日 11:30 前刷基线判定用；周末限定扫描不算）
@@ -506,6 +500,58 @@ function isPersistentPushEligible(d) {
   return getSlotStartHour(d) === 19
 }
 
+// ========================
+// 自动新增推送的平台时段分流（用户 2026-12-06 晚定）
+// ========================
+// 自动 ✨ 推送太吵、太分散注意力：只推他真会订的时段，其余场次静默——
+// 只是不发消息，基线/候选池/指定名单同步/联动同步/统计等内部状态照常处理
+// （静默场次仍可经 /run 即时全量推送与候选池被看到）。
+//   江户川：周末/祝日全推；平日只推开始时间 17:00–21:00（含两端）
+//   市川：周末/祝日全推；平日只推开始时间 11:00 之前（下午没空，上午偶尔可）
+// 时间一律按开始时间判定（与持续推送平日 19 点规则同口径）。与持续推送
+// 覆盖（周末/祝日 + 平日 19 点）是两套口径，互不影响、不要统一。
+// 未列出的平台默认全推；开始时间解析不出时不静默（宁推勿漏）。
+function getSlotStartMinutes(d) {
+  const raw = String(d?.start ?? String(d?.time || '').split(/[～~\-]/)[0] ?? '')
+  const m = raw.match(/(\d{1,2})(?::(\d{2}))?/)
+  return m ? Number(m[1]) * 60 + Number(m[2] || 0) : null
+}
+function isAddedPushAllowed(d) {
+  if (isWeekendOrHoliday(d)) return true
+  const start = getSlotStartMinutes(d)
+  if (start == null) return true
+  if (d.platform === 'edogawa') return start >= 17 * 60 && start <= 21 * 60
+  if (d.platform === 'ichikawa') return start < 11 * 60
+  return true
+}
+// 新增推送名单分流：pushable 进 ✨ 推送，silenced 只记日志不发消息
+function splitAddedForPush(slots) {
+  const pushable = []
+  const silenced = []
+  for (const d of slots || []) (isAddedPushAllowed(d) ? pushable : silenced).push(d)
+  return { pushable, silenced }
+}
+
+// ========================
+// 「实际推给用户过」的场次登记（减少通知降噪，用户 2026-12-06 晚定）
+// ========================
+// 新增/全量推送经 sendTelegram 发出、持续推送经 checkPersistentPush 发出时
+// 按 uid 登记；场次消失时只有登记过的才报 ⚠️ 已被预约——从未推过的场次
+// （被新增分流静默的、静默重扫吸收进基线的）消失时同样静默，噪音不能换个
+// 地方出现。只存内存：monitor 重启后登记清空，重启前推过、重启后消失的
+// 场次不再报减少通知（宁静默勿误报，与降噪目的同向）。场次消失时随即注销。
+const pushedSlotUids = new Set()
+function markSlotsPushed(slots) {
+  for (const d of slots || []) if (d && d.uid) pushedSlotUids.add(d.uid)
+}
+// 减少通知过滤：reported 才发 ⚠️ 已被预约，silenced 只记日志
+function filterRemovedToPushed(removedList) {
+  const reported = []
+  const silenced = []
+  for (const r of removedList || []) (pushedSlotUids.has(r.uid) ? reported : silenced).push(r)
+  return { reported, silenced }
+}
+
 // 放号月 slot 在放号时刻前不可预约：只推一次（首推），不参与持续重推；
 // 放号时刻一到自动恢复重推（登记保留，nextPushAt 已过期故下一轮即推）。
 // 放号时刻 = 当月 RELEASE_REMINDER.DAY 日 OPEN_AT（江户川默认 12 日 12:00）。
@@ -656,6 +702,8 @@ async function checkPersistentPush() {
         ''
       )
       await maybeSendPushToggle(botInstance, chatId, slots)
+      // 持续推送也是一个推送面：登记「推过」，消失时才报已被预约
+      markSlotsPushed(slots)
       // PR #58：发送侧补日志打点——重推发了完全不落日志时无从回溯/证实
       console.log(`[持续推送] ${platform} 重推 ${slots.length} 条`)
       for (const d of slots) {
@@ -1931,8 +1979,6 @@ async function runReleaseGrab(name) {
     releaseMilestone(name, `开抢 异常 ${e.message}`)
   } finally {
     st.releaseGrabbing = false
-    // /run 排队登记（PR #54）：开抢结束可能已排空，顺手尝试启动待执行扫描
-    void maybeStartDeferredRun()
   }
 }
 
@@ -2084,6 +2130,8 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
     const picked = weekendOnly ? slots.filter(d => isWeekendOrHoliday(d)) : slots
     const list = sortSlots(picked).slice(0, maxPush)
     if (list.length === 0) continue
+    // 实际进入推送名单（含折叠场地的查看空位快照）→ 登记「推过」，消失时才报已被预约
+    markSlotsPushed(list)
 
     // 按场地分组（空位多的场地一个"查看空位"按钮；场地内硬地/人工芝在摘要行内联）
     const byPlace = new Map()
@@ -2272,13 +2320,15 @@ async function callBookingServiceBatch(slots, platformName) {
 }
 
 // ========================
-// 手动扫描（Telegram /run、POST /api/run）
+// 手动 /run（Telegram /run、POST /api/run）
 // ========================
 // /run 状态消息收尾（PR #53）：telegram-bot 发的「⏳ 正在抓取最新数据...」
 // 状态消息随 /api/run 带 { chatId, messageId } 过来；本次 run 的平台全部
-// 真正执行完后统一收尾——有结果删状态消息、全无结果原地编辑为暂无可预约、
+// 执行完后统一收尾——有结果删状态消息、全无结果原地编辑为暂无可预约、
 // 有失败编辑为失败提示。同组平台共用同一 bot（telegram-bot 按 bot 分组），
 // 故用组内任一平台的 bot 身份编辑/删除即是发消息的同一账号。
+// /run 已改为即时推送现势（见下方 runManualPush），收尾仍走这套组机制，
+// 只是从「等一轮扫描」变成秒级完成。
 const manualRunStatus = createManualRunStatusRegistry({
   failsafeMs: 30 * 60 * 1000, // 完成回报万一丢失，30 分钟强制收尾，不留永远转圈的消息
   finalize: async (group) => {
@@ -2307,171 +2357,64 @@ const manualRunStatus = createManualRunStatusRegistry({
 
 
 // ========================
-// /run 排队守卫（PR #54）
+// /run 即时推送（用户 2026-12-06 晚定，取代原手动全量扫描）
 // ========================
-// 用户点 /run 时先查忙碌：扫描中 / 开抢中 / 放号扫描中 / 自动预约中（monitor
-// 侧状态）+ 插入队列非空 / 预约或取消执行中（booking 侧 /status）。任一忙 →
-// 不执行，只登记一个待执行扫描（deferredRunStore，重复 /run 不叠加）；全部
-// 排空后 maybeStartDeferredRun 自动开扫——那一刻才把 bot 的消息切回
-// 「正在抓取」文案并建 #53 状态组，排队期间状态消息停在「已排队」文案。
-function fetchBookingStatus(timeoutMs = 5000) {
-  return new Promise(resolve => {
-    const req = http.get(`${BOOKING_HOST}/status`, { timeout: timeoutMs }, res => {
-      let data = ''
-      res.on('data', chunk => { data += chunk })
-      res.on('end', () => {
-        try { resolve(JSON.parse(data)) } catch { resolve(null) }
-      })
-    })
-    req.on('timeout', () => { req.destroy(); resolve(null) })
-    req.on('error', () => resolve(null))
-  })
-}
-
-// 返回忙碌原因数组（空 = 空闲）。booking 查不到不阻塞（扫描是只读操作，
-// 查证失败不该把用户的 /run 永久挡住），只按 monitor 侧状态判断。
-async function checkRunBusy(names) {
-  const reasons = []
-  for (const name of names || []) {
-    const st = runtime[name]
-    if (!st) continue
-    if (st.scanning) reasons.push('扫描进行中')
-    if (st.releaseScanning) reasons.push('放号扫描进行中')
-    if (st.releaseGrabbing) reasons.push('开抢进行中')
-    if (st.autoBooking) reasons.push('自动预约进行中')
-  }
-  const bs = await fetchBookingStatus()
-  if (bs) {
-    if (bs.insertQueueSize > 0) reasons.push(`开抢插入队列 ${bs.insertQueueSize} 条`)
-    if (bs.batchRunning || bs.activeCount > 0) reasons.push('预约执行中')
-    if (bs.cancelRunning) reasons.push('取消执行中')
-  }
-  return [...new Set(reasons)]
-}
-
-// /run 守卫的排队分支：忙碌时登记待执行扫描并回 queued（重复 /run 回
-// duplicate、不叠加），返回 true 表示已回执、handler 不再继续执行；
-// 空闲返回 false，handler 按旧行为立即执行并建 #53 状态组。
-// 不带 statusMessage 的内部触发（面板 quickRun、预约后重扫）不走这里。
-async function tryQueueRun(sm, names, res) {
-  if (deferredRunStore.peek()) {
-    json(res, { success: true, queued: true, duplicate: true, message: '已排队' })
-    return true
-  }
-  const reasons = await checkRunBusy(names)
-  if (reasons.length === 0) return false
-  deferredRunStore.register({ chatId: sm.chatId, messageId: sm.messageId, botPlatform: names[0], platforms: names })
-  console.log(`[手动] /run 忙碌排队（${reasons.join('、')}），任务完成后自动扫描`)
-  json(res, { success: true, queued: true, reasons, message: '已排队，完成后自动扫描' })
-  return true
-}
-
-let deferredStarting = false
-async function maybeStartDeferredRun() {
-  const entry = deferredRunStore.peek()
-  if (!entry || deferredStarting) return
-  if (deferredRunStore.isExpired()) {
-    deferredRunStore.take()
-    console.log('[手动] 排队的手动扫描等待超时（30 分钟），已取消登记')
-    const b = getBotForPlatform(entry.botPlatform)
-    if (b) {
-      try {
-        await b.editMessageText('⏳ *排队超时*\n━━━━━━━━━━━━━━\n任务长时间未结束，本次排队扫描已取消，请稍后再试 /run', {
-          chat_id: entry.chatId, message_id: entry.messageId, parse_mode: 'Markdown'
-        })
-      } catch { /* 编辑失败静默：登记已清，用户重发 /run 即可 */ }
-    }
-    return
-  }
-  const reasons = await checkRunBusy(entry.platforms)
-  if (reasons.length > 0) return
-  deferredRunStore.take()
-  deferredStarting = true
-  try {
-    console.log(`[手动] 排队的手动扫描开始执行（${entry.platforms.join(', ')}）`)
-    const b = getBotForPlatform(entry.botPlatform)
-    if (b) {
-      // 真正开扫这一刻才切回「正在抓取」状态文案（排队期间不发，PR #54）
-      await b.editMessageText('🚀 *手动执行监控*\n━━━━━━━━━━━━━━\n⏳ 正在抓取最新数据...', {
-        chat_id: entry.chatId, message_id: entry.messageId, parse_mode: 'Markdown'
-      }).catch(() => {})
-    }
-    const group = manualRunStatus.create(entry.chatId, entry.messageId, entry.botPlatform, entry.platforms)
-    for (const p of entry.platforms) await requestManualScan(p, { statusGroup: group })
-  } catch (e) {
-    console.log('[手动] 排队的手动扫描启动失败:', e.message)
-  } finally {
-    deferredStarting = false
-  }
-}
-
-// 语义：用户主动触发 → 当前配置范围全量扫描并推送（不受 AUTO_BOOK 过滤限制），
-// 不更新全局 diff 状态（lastSet/currentData），避免手动 /run 干扰定时扫描的去重与减少通知。
-//
-// 与定时扫描共用 scanning 守卫：若当前正在扫描/auto-book，不丢弃请求，
-// 而是置 pendingManual，当前任务结束后立即执行一次手动全量扫描。
-async function runManualScan(platformName, options = {}) {
+// 后台扫描一直在实时算，/run 不再真的重扫一轮（江户川一轮约 2 分半）：
+// 直接把最近一轮已完成扫描的当前全量空位（currentSlotMap 现势）按既有
+// 全量版式立刻推给用户；某平台正在扫描中就用它上一轮完成的状态，不等
+// 它扫完。内容仍是全量——不按自动新增推送的平台时段分流过滤（分流只管
+// 自动新增推送这一条链）。
+// 与 #53/#54 的取舍：即时推送只读现势、不置 scanning 标志、不碰基线，
+// 与背景扫描/开抢/预约都没有冲突面，原 #54 的忙碌排队（deferred run）
+// 随之取消——点了就出结果，不再有「已排队」回执；#53 的状态消息组保留
+// 不变，只是现在秒级收尾（有结果删消息、全无结果改暂无、失败改失败提示）。
+// 结果判定沿用 C3 口径：按 sendTelegram 实际推送条数判 results/empty
+// （放号窗口内 weekendOnly 把平日全滤掉时现势非空也按 empty 收尾）。
+async function runManualPush(platformName, options = {}) {
   const { releaseReminder = false, statusGroup = null } = options
-  const st = runtime[platformName]
-  const platformConfig = config.getPlatform(platformName)
-  st.scanning = true
   // 状态消息组收尾回报：results=已推送结果 / empty=无结果 / error=失败
-  // （adapter 缺失等未走完的情况默认 error，见 try 外初始化）
   let outcome = 'error'
   try {
-    const adapter = loadPlatform(platformName)
-    if (adapter) {
-      const slots = await adapter.fetchSlots(platformConfig)
-      st.rawCells = Array.isArray(adapter.rawCells) ? adapter.rawCells : []
-      console.log(`[手动] ${platformName} 获取 ${slots.length} 个空位`)
-
-      const enriched = enrichSlots(slots, platformName, platformConfig)
-      const filtered = core.filterSlotsByConfig(enriched, platformConfig)
-
-      const weekendOnly = releaseReminder || inReleaseWindow(platformName)
-      const title = releaseReminder ? '⏰ 放号 · 周末/祝日空位（到点再点预约）' : undefined
-      const b = getBotForPlatform(platformName)
-      const chatId = getPlatformChatId(platformName)
-
-      // PR #54（C3）：按实际推送条数判 outcome——放号窗口内 weekendOnly 会把
-      // 平日时段全滤掉，filtered 非空但实际零推送时应按 empty 收尾（状态消息
-      // 改暂无提示），不能按 results 把状态消息删掉让用户干等。
-      const sentCount = filtered.length > 0
-        ? await sendTelegram(filtered, Date.now(), title, { weekendOnly })
-        : 0
-      if (sentCount > 0) {
-        outcome = 'results'
-      } else if (statusGroup) {
-        // 带状态消息组：不在这里另发「暂无可预约」，等全组完成时统一收尾
-        outcome = 'empty'
-      } else if (b && chatId) {
-        await b.sendMessage(
-          chatId,
-          releaseReminder
-            ? `📭 *窗口内暂无周末/祝日空位*\n━━━━━━━━━━━━━━\n继续按间隔自动重扫`
-            : `📭 *暂无可预约*\n━━━━━━━━━━━━━━\n可以稍后再试 /run`,
-          { parse_mode: 'Markdown' }
-        )
-        outcome = 'empty'
-      } else {
-        outcome = 'empty'
-      }
+    const slots = [...currentSlotMap.values()].filter(s => s.platform === platformName)
+    console.log(`[手动] ${platformName} 即时推送当前空位 ${slots.length} 个`)
+    const weekendOnly = releaseReminder || inReleaseWindow(platformName)
+    const title = releaseReminder ? '⏰ 放号 · 周末/祝日空位（到点再点预约）' : undefined
+    const b = getBotForPlatform(platformName)
+    const chatId = getPlatformChatId(platformName)
+    const sentCount = slots.length > 0
+      ? await sendTelegram(slots, Date.now(), title, { weekendOnly })
+      : 0
+    if (sentCount > 0) {
+      outcome = 'results'
+    } else if (statusGroup) {
+      // 带状态消息组：不在这里另发「暂无可预约」，等全组完成时统一收尾
+      outcome = 'empty'
+    } else if (b && chatId) {
+      await b.sendMessage(
+        chatId,
+        releaseReminder
+          ? `📭 *窗口内暂无周末/祝日空位*\n━━━━━━━━━━━━━━\n继续按间隔自动重扫`
+          : `📭 *暂无可预约*\n━━━━━━━━━━━━━━\n可以稍后再试 /run`,
+        { parse_mode: 'Markdown' }
+      )
+      outcome = 'empty'
+    } else {
+      outcome = 'empty'
     }
   } catch (e) {
-    console.log(`[手动] ${platformName} 扫描失败:`, e.message)
+    console.log(`[手动] ${platformName} 即时推送失败:`, e.message)
     outcome = 'error'
   } finally {
-    st.scanning = false
-    // 先回报本平台完成，再排空队列：排队的手动扫描带的是它自己的组，
-    // 在它真正执行完时另行回报，不会提前收尾本组
+    // 先回报本平台完成，再排空可能排队的静默重扫（与旧手动扫描同钩子）
     if (statusGroup) await manualRunStatus.complete(statusGroup, platformName, outcome)
-    await drainPendingManual(platformName)
     await drainSilentRescan(platformName)
   }
 }
 
-// 手动请求入口：正在扫描/auto-book 则排队，否则立即执行全量扫描
-// 带 statusGroup 时，所有提前返回的路径也要回报完成，否则组永远等不到该平台
+// 手动请求入口：守卫口径与旧版一致（平台不存在→error、停用→empty、
+// 无 adapter→error、无目标场地→empty，带组时都回报完成）；守卫通过后
+// 不再排队、不再重扫，直接即时推送现势——平台正在扫描/auto-book 也照推
+// （用的是上一轮完成的状态）。
 async function requestManualScan(platformName, options = {}) {
   const { statusGroup = null } = options
   const skip = async (outcome) => {
@@ -2484,25 +2427,7 @@ async function requestManualScan(platformName, options = {}) {
   const adapter = loadPlatform(platformName)
   if (!adapter) { await skip('error'); return }
   if (!platformConfig.TARGET_PLACE?.length) { await skip('empty'); return }
-
-  if (st.scanning || st.autoBooking) {
-    st.pendingManual = true
-    st.pendingManualOptions = options
-    console.log(`[手动] ${platformName} 当前任务进行中，手动全量扫描已排队（结束后立即执行）`)
-    return
-  }
-  await runManualScan(platformName, options)
-}
-
-// 当前任务结束后，若期间有手动请求 → 立即执行一次手动全量扫描（不丢弃用户请求）
-async function drainPendingManual(platformName) {
-  const st = runtime[platformName]
-  if (!st || !st.pendingManual) return
-  st.pendingManual = false
-  const options = st.pendingManualOptions || {}
-  st.pendingManualOptions = null
-  console.log(`[手动] ${platformName} 执行排队的手动全量扫描`)
-  await runManualScan(platformName, options)
+  await runManualPush(platformName, options)
 }
 
 // ========================
@@ -2511,13 +2436,11 @@ async function drainPendingManual(platformName) {
 // 预约成功后刷一次全量数据，但零推送：走 scanPlatform 的 silent 模式——
 // 基线/currentSlotMap/候选池/指定名单同步与常规扫描完全一致地更新，
 // 刚订掉场次的消失被基线直接吸收（下一轮常规扫描不再产生多余 diff）。
-// 与用户 /run 的手动扫描是两条路：手动扫描不更新基线、全量推送，不变。
+// 与用户 /run 是两条路：/run 即时推送现势、不更新基线；静默重扫更新数据、零推送。
 // 短时合并：平台忙时只排一个（见 silent-rescan.js），执行中再触发最多
 // 补跑一次，被合并的触发打一行短日志。
-// monitor 侧忙碌口径（PR #58）：与 /run 守卫 checkRunBusy 的 monitor 侧
-// 四项一致（含 releaseGrabbing——此前静默侧漏了它，开抢尾声可能与静默
-// 扫描并发一轮）。checkRunBusy 还要逐项拼原因并叠加 booking 侧状态，
-// 故不共用此函数，仅口径对齐。
+// monitor 侧忙碌口径（PR #58）：扫描/放号扫描/开抢/自动预约四项（含
+// releaseGrabbing——此前静默侧漏了它，开抢尾声可能与静默扫描并发一轮）。
 function isMonitorSideBusy(st) {
   return !!(st && (st.scanning || st.releaseScanning || st.releaseGrabbing || st.autoBooking))
 }
@@ -2936,6 +2859,13 @@ async function scanPlatform(name, options = {}) {
     if (periodClosedRemoved.length > 0) {
       console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${periodClosedRemoved.length} 个（申込期間外，不发减少通知）`)
     }
+    // 减少通知只报「实际推给用户过」的场次（用户 2026-12-06 晚定）：从未推过
+    // 的场次消失时同样静默。申込期間外已在上面先行分类摘出、走自己的汇总，
+    // 本过滤只作用于 notifyRemoved，两条路径互不影响。
+    const { reported: notifyRemovedPushed, silenced: unpushedRemoved } = filterRemovedToPushed(notifyRemoved)
+    if (unpushedRemoved.length > 0) {
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${unpushedRemoved.length} 个（未推送过，不发减少通知）`)
+    }
     const baselineRanges = new Map()
     for (const k of st.lastSet) {
       const [place, , date, time] = k.split('_')
@@ -2984,20 +2914,29 @@ async function scanPlatform(name, options = {}) {
       for (const d of added) {
         if (isPersistentPushEligible(d)) armPersistentPush(d, name)
       }
-      if (config.getEffective('NOTIFY_ADDED', name) !== false && pushAdded.length > 0) {
-        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送新增通知 ${pushAdded.length}`)
+      // 平台时段分流（用户 2026-12-06 晚定）：分流外的场次不发 ✨ 推送，
+      // 只记一行静默日志；持续推送登记（上一段）与 auto-book 仍按 added 全量。
+      const { pushable: pushableAdded, silenced: filteredAdded } = splitAddedForPush(pushAdded)
+      if (filteredAdded.length > 0) {
+        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 新增推送静默 ${filteredAdded.length} 个（平台时段分流外，不发新增通知）`)
+      }
+      if (config.getEffective('NOTIFY_ADDED', name) !== false && pushableAdded.length > 0) {
+        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送新增通知 ${pushableAdded.length}`)
         // 新增通知（用户 2026-12-06 定）：标题 ✨ 有新场地，正文只留标题，场次信息
         // 全在按钮文字上（A 案「只留按钮」：避免正文与按钮同行信息重复显示两次；
         // 14:55 曾给正文加场次行供 iOS 横幅预览，用户看过实样后改定 A 案，接受横幅只显示标题）。
-        await sendTelegram(pushAdded, currentVersion, '✨ 有新场地', { weekendOnly })
+        await sendTelegram(pushableAdded, currentVersion, '✨ 有新场地', { weekendOnly })
       }
       await autoBookPlatform(name, added, platformConfig, trace)
     }
 
-    // 空位消失即注销持续推送（静默模式只注销登记、不发减少通知）
-    for (const r of removed) removePersistentPushByUid(r.uid)
-    if (notifyRemoved.length > 0 && !silent && config.getEffective('NOTIFY_REMOVED', name) !== false) {
-      await sendRemovedTelegram(notifyRemoved, { weekendOnly })
+    // 空位消失即注销持续推送与「推过」登记（静默模式只注销登记、不发减少通知）
+    for (const r of removed) {
+      removePersistentPushByUid(r.uid)
+      pushedSlotUids.delete(r.uid)
+    }
+    if (notifyRemovedPushed.length > 0 && !silent && config.getEffective('NOTIFY_REMOVED', name) !== false) {
+      await sendRemovedTelegram(notifyRemovedPushed, { weekendOnly })
     }
     // 申込期間外汇总（用户 2026-12-06 补定）：逐条静默之外每轮补发一条汇总，
     // 提醒旧推送按钮已失效。不套 weekendOnly / NOTIFY_REMOVED（它不是逐条
@@ -3009,12 +2948,8 @@ async function scanPlatform(name, options = {}) {
     console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 扫描失败:`, e.message)
   } finally {
     st.scanning = false
-    // 期间有手动请求 → 结束后立即执行手动全量扫描（不丢弃）
-    await drainPendingManual(name)
     // 期间有订后静默重扫排队 → 接着执行（PR #55）
     await drainSilentRescan(name)
-    // /run 排队登记（PR #54）：本轮结束可能已排空，顺手尝试启动待执行扫描
-    void maybeStartDeferredRun()
   }
 }
 
@@ -3074,9 +3009,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     // POST /api/run   body: { platforms?: string[], statusMessage?: { chatId, messageId }, silent?: boolean }
-    // 手动扫描走 requestManualScan：正在扫描/auto-book 时排队，结束后立即执行，不丢弃请求
+    // /run 即时推送（2026-12-06 晚改定）：走 requestManualScan → runManualPush，
+    // 不再重扫，直接推 currentSlotMap 现势，秒级返回；忙碌不排队（无 deferred）。
     // statusMessage（PR #53）：telegram-bot /run 的状态消息，本次 run 全平台完成时
-    // 由 monitor 收尾（删/改文案）；不带该字段时行为与旧版完全一致（向后兼容）
+    // 由 monitor 收尾（删/改文案）；不带该字段时各平台自行发暂无提示（面板 quickRun）
     if (req.method === 'POST' && pathname === '/api/run') {
       const body = await parseBody(req).catch(() => null)
       const platforms = Array.isArray(body?.platforms) ? body.platforms : null
@@ -3084,22 +3020,20 @@ const server = http.createServer(async (req, res) => {
       const sm = body?.statusMessage
       const hasStatusMessage = !!(sm && Number.isFinite(sm.chatId) && Number.isFinite(sm.messageId) && names.length > 0)
       // 订后静默重扫（PR #55）：silent=true 且不带 statusMessage → 走静默路
-      // （只更新数据、零推送、短时合并），不进手动扫描与 /run 排队守卫
+      // （只更新数据、零推送、短时合并），不进 /run 即时推送
       if (body?.silent === true && !hasStatusMessage) {
         ;(async () => {
           for (const p of names) await requestSilentRescan(p)
         })().catch(e => console.error('[/api/run] 静默重扫 error:', e))
         return json(res, { success: true, message: '静默重扫已触发' })
       }
-      // /run 排队守卫（PR #54）：带 statusMessage 时忙碌排队，见 tryQueueRun
-      if (hasStatusMessage && await tryQueueRun(sm, names, res)) return
       const statusGroup = hasStatusMessage
         ? manualRunStatus.create(sm.chatId, sm.messageId, names[0], names)
         : null
       ;(async () => {
         for (const p of names) await requestManualScan(p, statusGroup ? { statusGroup } : {})
       })().catch(e => console.error('[/api/run] error:', e))
-      return json(res, { success: true, message: '扫描已触发' })
+      return json(res, { success: true, message: '已即时推送当前空位' })
     }
 
     // POST /api/pause —— 暂停所有平台 scheduler，清理所有 timer
@@ -3550,11 +3484,6 @@ async function start() {
   // 放号日定向扫描 + 自动抢：每 30s 轮询一次（只有配置了 RELEASE_REMINDER 的平台会命中）
   checkReleaseFlow()
   setInterval(checkReleaseFlow, 30 * 1000)
-
-  // /run 排队守卫（PR #54）：每 15s 尝试启动待执行扫描——booking 侧占用
-  // （预约/取消/插入队列）的排空没有 monitor 侧事件可挂，靠轮询兜底；
-  // monitor 侧任务结束点（扫描/开抢 finally）也会顺手调一次。
-  setInterval(() => { maybeStartDeferredRun().catch(e => console.error('[手动] 排队扫描启动检查失败:', e.message)) }, 15 * 1000)
 
   // 订后静默重扫兜底排空（PR #55）：排队中的静默重扫主要靠扫描收尾点排空，
   // 这里每 15s 顺手看一眼，防它卡在没有扫描收尾事件的任务后面
