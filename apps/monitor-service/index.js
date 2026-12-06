@@ -583,6 +583,17 @@ function filterRemovedToPushed(removedList) {
   return { reported, silenced }
 }
 
+// 静默日志附名（用户 2026-12-07 定）：静默分类只记个数时，事后想抽查被静默的
+// 是哪个场次无从查起（2026-12-07 早：市川一个被分流静默又消失的场次无法确认
+// 身份）。静默类日志在计数后附场次标识，格式与 [持续推送] 登记行一致（场地
+// 日期 时间），多个以「；」分隔；max 给定时超限只列前 max 个 + 「…等 N 个」，
+// 保持日志行短。只做呈现拼接，不参与任何判定。
+function formatSilencedSlotNames(slots, max) {
+  const names = (slots || []).map(s => `${s.place} ${s.dateDisplay || formatDateDisplayFromIso(s.date) || s.date} ${s.time}`)
+  if (max && names.length > max) return `${names.slice(0, max).join('；')}…等 ${names.length} 个`
+  return names.join('；')
+}
+
 // 放号月 slot 在放号时刻前不可预约：只推一次（首推），不参与持续重推；
 // 放号时刻一到自动恢复重推（登记保留，nextPushAt 已过期故下一轮即推）。
 // 放号时刻 = 当月 RELEASE_REMINDER.DAY 日 OPEN_AT（江户川默认 12 日 12:00）。
@@ -2888,14 +2899,14 @@ async function scanPlatform(name, options = {}) {
       ? realRemoved.filter(r => !closedDaySet.has(`${r.place}|${r.date}`))
       : realRemoved
     if (periodClosedRemoved.length > 0) {
-      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${periodClosedRemoved.length} 个（申込期間外，不发减少通知）`)
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${periodClosedRemoved.length} 个（申込期間外，不发减少通知）：${formatSilencedSlotNames(periodClosedRemoved, 5)}`)
     }
     // 减少通知只报「实际推给用户过」的场次（用户 2026-12-06 晚定）：从未推过
     // 的场次消失时同样静默。申込期間外已在上面先行分类摘出、走自己的汇总，
     // 本过滤只作用于 notifyRemoved，两条路径互不影响。
     const { reported: notifyRemovedPushed, silenced: unpushedRemoved } = filterRemovedToPushed(notifyRemoved)
     if (unpushedRemoved.length > 0) {
-      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${unpushedRemoved.length} 个（未推送过，不发减少通知）`)
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 静默移出 ${unpushedRemoved.length} 个（未推送过，不发减少通知）：${formatSilencedSlotNames(unpushedRemoved)}`)
     }
     const baselineRanges = new Map()
     for (const k of st.lastSet) {
@@ -2907,8 +2918,9 @@ async function scanPlatform(name, options = {}) {
       baselineRanges.get(key).push(r)
     }
     const pushAdded = added.filter(d => !coveredBy(d.place, d.date, hourRange(d.time), baselineRanges.get(`${d.place}|${d.date}`) || []))
-    if (pushAdded.length !== added.length) {
-      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 新增推送静默 ${added.length - pushAdded.length} 个（重切块，基线已覆盖）`)
+    const resegSilencedAdded = added.filter(d => !pushAdded.includes(d))
+    if (resegSilencedAdded.length > 0) {
+      console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 新增推送静默 ${resegSilencedAdded.length} 个（重切块，基线已覆盖）：${formatSilencedSlotNames(resegSilencedAdded)}`)
     }
 
     core.recordStats('added', added)
@@ -2949,7 +2961,7 @@ async function scanPlatform(name, options = {}) {
       // 只记一行静默日志；持续推送登记（上一段）与 auto-book 仍按 added 全量。
       const { pushable: pushableAdded, silenced: filteredAdded } = splitAddedForPush(pushAdded)
       if (filteredAdded.length > 0) {
-        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 新增推送静默 ${filteredAdded.length} 个（平台时段分流外，不发新增通知）`)
+        console.log(`[MONITOR][${name.toUpperCase()}][${trace}] 新增推送静默 ${filteredAdded.length} 个（平台时段分流外，不发新增通知）：${formatSilencedSlotNames(filteredAdded)}`)
       }
       if (config.getEffective('NOTIFY_ADDED', name) !== false && pushableAdded.length > 0) {
         console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送新增通知 ${pushableAdded.length}`)
