@@ -1095,8 +1095,7 @@ function toggleBatchPush(batchId) {
 // 点一下开关持续推送；覆盖外的平日空位不带铃铛、不参与持续推送。铃铛状态取自持续推送登记：
 // 新增路径会先登记再推送，因此新增的覆盖内空位首推即显示 🔔；首推/全量推送里的覆盖内空位尚未登记，
 // 显示 🔕，点一下即登记开启。
-async function sendBookButtons(bot, chatId, slots, header, options = {}) {
-  const { withSlotLines = false } = options
+async function sendBookButtons(bot, chatId, slots, header) {
   for (let i = 0; i < slots.length; i += MAX_INLINE_BUTTONS) {
     const part = slots.slice(i, i + MAX_INLINE_BUTTONS)
     // 周末/祝日空位占两行：预约按钮独占一行（信息不再被同行铃铛挤截断），
@@ -1118,14 +1117,8 @@ async function sendBookButtons(bot, chatId, slots, header, options = {}) {
     // 零宽空格 U+200B、盲文字形 U+2800 两种隐形字符均被判空 400（2026-12-05 23:37、12-06 00:16
     // 两次实测吃掉推送），只能退到「文字行 = 第一条空位信息」。
     const headText = header && String(header).trim() ? String(header) : null
-    // withSlotLines（新增推送专用，用户 2026-12-06 14:55）：标题行之下把本页每条
-    // 空位的信息行也写进正文——iOS 通知横幅只显示正文不显示按钮文字，只写标题
-    // 时横幅上看不到场地/日期/时间。按钮保持不变。
-    const slotLines = withSlotLines
-      ? part.map(d => formatSlotText(d, getPlatformConfig(d.place))).join('\n')
-      : null
     const h = headText
-      ? ((i === 0 ? headText : `${headText}\n（第 ${i / MAX_INLINE_BUTTONS + 1} 页）`) + (slotLines ? `\n${slotLines}` : ''))
+      ? (i === 0 ? headText : `${headText}\n（第 ${i / MAX_INLINE_BUTTONS + 1} 页）`)
       : formatSlotText(part[0], getPlatformConfig(part[0].place))
     await bot.sendMessage(chatId, h, { reply_markup: { inline_keyboard: rows } })
   }
@@ -2075,7 +2068,7 @@ function placeSummaryLine(place, slots, platformConfig) {
 // （放号窗口内只有平日时段时实际零推送，旧口径会误报 results 删掉状态消息）。
 // 其余调用方忽略返回值，行为不变。
 async function sendTelegram(data, version, title = '🆕 可预约（点击直接预约）', options = {}) {
-  const { weekendOnly = false, slotLinesInText = false } = options
+  const { weekendOnly = false } = options
   const grouped = groupSlotsByPlatform(data)
   let sentCount = 0
 
@@ -2102,7 +2095,7 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
 
     // 单场地且空位少 → 直接全部 book 按钮（周末在前，保持一键预约）
     if (places.length === 1 && list.length <= MAX_INLINE_BUTTONS) {
-      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(list), title, { withSlotLines: slotLinesInText })
+      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(list), title)
       sentCount += list.length
       continue
     }
@@ -2115,12 +2108,12 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
     const placeHeader = (place, n) => title
       ? `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(place)} ${placeShort(place)}（${n} 个）`
       : ''
-    await sendBookButtons(botInstance, chatId, firstSlots, placeHeader(firstPlace, byPlace.get(firstPlace).length), { withSlotLines: slotLinesInText })
+    await sendBookButtons(botInstance, chatId, firstSlots, placeHeader(firstPlace, byPlace.get(firstPlace).length))
 
     const rest = places.slice(1)
     for (const p of rest.filter(p => byPlace.get(p).length <= MAX_INLINE_BUTTONS)) {
       const pSlots = byPlace.get(p)
-      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(pSlots), placeHeader(p, pSlots.length), { withSlotLines: slotLinesInText })
+      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(pSlots), placeHeader(p, pSlots.length))
     }
 
     const collapsed = rest.filter(p => byPlace.get(p).length > MAX_INLINE_BUTTONS)
@@ -2993,9 +2986,10 @@ async function scanPlatform(name, options = {}) {
       }
       if (config.getEffective('NOTIFY_ADDED', name) !== false && pushAdded.length > 0) {
         console.log(`[MONITOR][${name.toUpperCase()}][${trace}] PUSH 发送新增通知 ${pushAdded.length}`)
-        // 新增通知（用户 2026-12-06 08:50 定标题；14:55 补正文信息行）：标题 ✨ 有新场地，
-        // 正文带每条空位的信息行（iOS 横幅只显示正文），按钮保留。不用「点击直接预约」长提示。
-        await sendTelegram(pushAdded, currentVersion, '✨ 有新场地', { weekendOnly, slotLinesInText: true })
+        // 新增通知（用户 2026-12-06 定）：标题 ✨ 有新场地，正文只留标题，场次信息
+        // 全在按钮文字上（A 案「只留按钮」：避免正文与按钮同行信息重复显示两次；
+        // 14:55 曾给正文加场次行供 iOS 横幅预览，用户看过实样后改定 A 案，接受横幅只显示标题）。
+        await sendTelegram(pushAdded, currentVersion, '✨ 有新场地', { weekendOnly })
       }
       await autoBookPlatform(name, added, platformConfig, trace)
     }
