@@ -8,12 +8,14 @@
  *
  * 扫描与预约均优先走纯 HTTP（http-scan.js / http-book.js），技术失败回退浏览器。
  * 浏览器方法自行管理浏览器生命周期。
+ * 取消预约（cancelReservation）只有纯 HTTP 实现（cancel.js），无浏览器回退。
  */
 const { chromium } = require('playwright')
 const { createTrace, normalizeTimeRange, formatDateDisplayFromIso, setHumanPauseRange, captureFailureEvidence } = require('@tennis-bot/utils')
 const { parsePage } = require('./parser')
 const { fetchRawSlotsHttp } = require('./http-scan')
 const { bookViaHttp } = require('./http-book')
+const { cancelReservationViaHttp } = require('./cancel')
 const { clickSlot } = require('./booking')
 const {
   navigateToSports,
@@ -200,6 +202,17 @@ class IchikawaAdapter {
     } finally {
       await browser.close()
     }
+  }
+
+  /**
+   * 取消一条官网预约（纯 HTTP，按次登录；与江户川 cancelReservation
+   * 同接口同红线：成功必须回读列表验证消失，见 ./cancel.js 文件头）。
+   * 取消没有浏览器回退——用户明确新功能只走 API，失败如实返回。
+   * @param {Object} record - bot 预约记录 { place, court, date, time, ... }
+   * @returns {Promise<{success:boolean, kind?:string, message:string, alreadyGone?:boolean}>}
+   */
+  async cancelReservation(record) {
+    return cancelReservationViaHttp(this._baseUrl, record)
   }
 
   _getDurationText(config) {

@@ -14,7 +14,7 @@
  *   GET  /api/booked           -> 全部预约记录
  *   GET  /api/booked/schedule  -> 未开始预约（按时间排序）
  *   POST /api/booked/disable-reminder  { uid }
- *   POST /api/booked/cancel   { uid }                  江户川官网真取消（回读验证后同步移除本地记录）
+ *   POST /api/booked/cancel   { uid }                  官网真取消（江户川/市川，回读验证后同步移除本地记录）
  *   POST /api/booked/sync     -> 手动触发官网预约同步对账（江户川，只读）
  *   POST /api/config/reload   -> 从 Monitor 热重拉配置并生效（失败保留现有配置，如实返回结果）
  *   DELETE /api/booked/:uid
@@ -570,13 +570,15 @@ async function handleBookBatch(body) {
   }
 }
 
-// 官网真取消（江户川）：按 uid 定位本地记录 → 适配器纯 HTTP 取消（按次
-// 登录、回读验证）→ 成功后把本地记录一并移除（先备份，与同步对账同一套
-// 落盘习惯；即使本地移除失败，30 分钟内的官网同步也会按「官网已无此
-// 预约」对账删掉，不会双写冲突）。bot 订的与官网订的（origin: site-sync）
-// 都是用户账号下的官网预约，一视同仁可取消。
+// 官网真取消（江户川/市川）：按 uid 定位本地记录 → 按记录 platform
+// 分发到对应适配器的纯 HTTP 取消（按次登录、回读验证）→ 成功后把
+// 本地记录一并移除（先备份，与同步对账同一套落盘习惯；江户川即使
+// 本地移除失败，30 分钟内的官网同步也会按「官网已无此预约」对账删
+// 掉；市川无官网同步，本地移除即唯一收尾）。bot 订的与官网订的
+// （origin: site-sync）都是用户账号下的官网预约，一视同仁可取消。
 // 与预订/预热/同步互斥（官网单点登录， concurrent 登录会互踢）：占用中
 // 返回 409 让用户稍后再试。站点业务拒绝判 final，不重试。
+const CANCELLABLE_PLATFORMS = new Set(['edogawa', 'ichikawa'])
 async function handleCancelBooked(body) {
   const { uid } = body || {}
   if (!uid) return { status: 400, body: { success: false, message: '缺少 uid' } }
@@ -585,15 +587,15 @@ async function handleCancelBooked(body) {
   if (!record) {
     return { status: 404, body: { success: false, message: '未找到对应预约记录（可能已取消）' } }
   }
-  if (record.platform !== 'edogawa') {
-    return { status: 400, body: { success: false, message: '仅江户川预约支持在线取消' } }
+  if (!CANCELLABLE_PLATFORMS.has(record.platform)) {
+    return { status: 400, body: { success: false, message: '该平台预约不支持在线取消' } }
   }
   if (activeCount > 0 || batchRunning || preparing || parkStore.current() || syncRunning || cancelRunning) {
     return { status: 409, body: { success: false, message: '预约/预热/同步进行中，请稍后再试' } }
   }
-  const adapter = loadPlatform('edogawa')
+  const adapter = loadPlatform(record.platform)
   if (!adapter || typeof adapter.cancelReservation !== 'function') {
-    return { status: 500, body: { success: false, message: 'edogawa 适配器不可用' } }
+    return { status: 500, body: { success: false, message: `${record.platform} 适配器不可用` } }
   }
   cancelRunning = true
   try {
@@ -725,7 +727,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, { success: true, reminderEnabled: newState })
     }
 
-    // POST /api/booked/cancel（江户川官网真取消：回读验证后同步移除本地记录）
+    // POST /api/booked/cancel（官网真取消，江户川/市川：回读验证后同步移除本地记录）
     if (req.method === 'POST' && pathname === '/api/booked/cancel') {
       const body = await parseBody(req)
       const result = await handleCancelBooked(body)

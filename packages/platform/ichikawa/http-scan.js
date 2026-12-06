@@ -547,5 +547,6 @@ module.exports = {
   reachTimePage,
   parseTimeGridHtml,
   getSkipCourtContains,
+  WebFormsSession,
   _dom: { parseHtml, innerText, findAll, firstDesc, extractForm }
 }
