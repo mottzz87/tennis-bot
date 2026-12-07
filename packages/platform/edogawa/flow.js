@@ -236,12 +236,17 @@ function collectSomeCells(month, startDate, endDate) {
 // 30 天窗口内 time-over 只有「整日全是」或「完全没有」两种形态（无混合）。
 // 只认整日全关，避免把普通满场误判成申请期结束。
 // 数据来自 queryMonth 已拉取的 SearchCondition 模型，不新增请求。
+// 只统计网球面行（与 collectSomeCells 同口径）：混合设施（スポーツランド等）
+// 的非网球行（フットサル等）申请期不同、cell 不随网球一起变 time-over，
+// 全行统计会让该设施日永远凑不齐「全关」——2026-12-07 15:02 实证：
+// スポーツランド 12/8 三面消失被误报「已被预约」，其余纯网球设施正常静默。
 function collectClosedDays(month) {
   const byKey = new Map()
   for (const d of month || []) {
     const place = d.FacilityName
     if (!place) continue
     for (const r of d.Rows || []) {
+      if (!isTennisCourt(r.ObjectName, d.FacilityName)) continue
       for (const c of r.Cells || []) {
         if (!c.UseDate) continue
         const date = String(c.UseDate).slice(0, 10)
