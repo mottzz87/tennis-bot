@@ -728,9 +728,11 @@ async function checkPersistentPush() {
     const chatId = getPlatformChatId(platform)
     if (!botInstance || !chatId) continue
     try {
+      // 标题行固定文案（用户 2026-12-09 定）：不再用 header 空串——空串会让
+      // sendBookButtons 回退到「第一条空位明细」作文字行，用户明确不要那种。
       await sendBookButtons(
         botInstance, chatId, sortWeekendOrHolidayFirst(slots),
-        ''
+        '✨ 有新场地定时推送'
       )
       await maybeSendPushToggle(botInstance, chatId, slots)
       // 持续推送也是一个推送面：登记「推过」，消失时才报已被预约
