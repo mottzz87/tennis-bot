@@ -331,6 +331,17 @@ async function getBookedReminderIntervalMs(platformName) {
   return 2 * 60 * 60 * 1000
 }
 
+async function getBookedReminderLeadMs(platformName) {
+  // 默认 12 小时，从配置读取（global + 平台配置合并，平台优先），与
+  // BOOKED_REMINDER_INTERVAL_HOURS 同一口径：汇总只在最近一场开场前
+  // BOOKED_REMINDER_LEAD_HOURS 小时内才开始推（用户 2026-12-10 定）。
+  const globalCfg = await getGlobalConfig()
+  const pc = platformName ? await getPlatformConfig(platformName) : {}
+  const hours = Number({ ...globalCfg, ...pc }.BOOKED_REMINDER_LEAD_HOURS)
+  if (Number.isFinite(hours) && hours > 0) return Math.floor(hours * 60 * 60 * 1000)
+  return 12 * 60 * 60 * 1000
+}
+
 function getFutureBookedSlots(slots) {
   const now = Date.now()
   return slots.filter(s => {
@@ -374,13 +385,16 @@ async function deleteReminderMessagesByUcode(ucode) {
   return deleted
 }
 
-async function pushBookedReminder() {
+// 返回值：true = 本轮已消费发送间隔（已发送，或没有可发的汇总）；
+// false = 被 12h 窗口门挡下未发送，调度侧不更新 lastBookedReminderAt，
+// 进窗后的下一个 tick 立即补发。
+async function pushBookedReminder(leadMs) {
   const res = await bookingApi('GET', '/api/booked/schedule')
-  if (!res.data?.slots) return
+  if (!res.data?.slots) return true
   // PR #57：汇总同样按展示合并计数/成行（合并组任一成员关提醒则整组
   // 不进汇总——展示记录的 reminderEnabled 已是组内 AND，过滤口径不变）。
   const future = mergeBookedForDisplay(res.data.slots).filter(s => eligibleForBookedSummary(s))
-  if (future.length === 0) return
+  if (future.length === 0) return true
 
   // 全部平台合并为一条消息推送，不再按平台分开
   future.sort((a, b) => {
@@ -388,6 +402,11 @@ async function pushBookedReminder() {
     const tb = parseSlotStartDateTimeSafe(b)?.getTime() ?? 0
     return ta - tb
   })
+
+  // 12h 窗口门（用户 2026-12-10）：最近一场（排序后第一条）开场还超过
+  // BOOKED_REMINDER_LEAD_HOURS 小时，本轮不推；计数/状态维护不受影响。
+  const nearestStart = parseSlotStartDateTimeSafe(future[0])
+  if (leadMs != null && nearestStart && nearestStart.getTime() - Date.now() > leadMs) return false
 
   const CHUNK = 10
   const reminderBot = bots[0] // 跨平台合并后统一走默认 bot
@@ -409,6 +428,7 @@ async function pushBookedReminder() {
   // PR #58：发送侧补日志打点——汇总发了完全不落日志时，计数口径类改动
   // （如 PR #56）永远无法从日志证实。
   console.log(`[已预约提醒] 已发送汇总 ${future.length} 条`)
+  return true
 }
 
 async function pushUpcomingReminder() {
@@ -460,10 +480,13 @@ async function pushUpcomingReminder() {
 async function pushBookedReminderBySchedule() {
   const now = Date.now()
   // 调度是全局定时器，无平台上下文：取默认活动平台的合并配置
-  const intervalMs = await getBookedReminderIntervalMs(await getActivePlatform())
+  const platform = await getActivePlatform()
+  const intervalMs = await getBookedReminderIntervalMs(platform)
   if (now - lastBookedReminderAt < intervalMs) return
-  await pushBookedReminder()
-  lastBookedReminderAt = now
+  const leadMs = await getBookedReminderLeadMs(platform)
+  // 窗口外跳过时不更新 lastBookedReminderAt：最近一场进入 12h 窗口后，
+  // 下一个 tick 即补发，之后仍按 intervalMs 的节奏推。
+  if (await pushBookedReminder(leadMs)) lastBookedReminderAt = now
 }
 
 // ========================
