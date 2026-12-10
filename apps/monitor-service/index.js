@@ -210,6 +210,23 @@ async function loadState() {
   for (const name of config.getPlatformNames()) {
     runtime[name].lastSet = new Set(Array.isArray(partitioned?.[name]) ? partitioned[name] : [])
   }
+
+  // 持续推送登记恢复（落盘含开/关状态）：先全量装回内存，启动后由
+  // reconcileRestoredPersistentPush 与首轮扫描对账，失效的静默注销。
+  const savedPersistent = await storage.getPersistentPush()
+  let restored = 0
+  for (const e of Array.isArray(savedPersistent) ? savedPersistent : []) {
+    if (!e?.slot?.ucode || !e?.platform) continue
+    persistentPush.set(e.slot.ucode, {
+      slot: e.slot,
+      platform: e.platform,
+      nextPushAt: Number(e.nextPushAt) || 0,
+      pushCount: Number(e.pushCount) || 0,
+      enabled: e.enabled !== false
+    })
+    restored++
+  }
+  if (restored > 0) console.log(`[持续推送] 已从磁盘恢复登记 ${restored} 条（待首轮扫描对账）`)
 }
 
 // ========================
@@ -225,6 +242,14 @@ function saveLastSets() {
 
 function saveAutoBooked() {
   storage.saveAutoBooked(autoBookedUIDs)
+}
+
+// 持续推送登记落盘：登记全量序列化（含 enabled 开/关状态），每次变更后调用
+function savePersistentPush() {
+  storage.savePersistentPush([...persistentPush.values()].map(e => ({
+    slot: e.slot, platform: e.platform,
+    nextPushAt: e.nextPushAt, pushCount: e.pushCount, enabled: e.enabled
+  })))
 }
 
 // ========================
@@ -472,11 +497,12 @@ async function pushRemainderSlots(bot, chatId, remainders) {
 // 场景：别人取消的周末/祝日空位只推一次的话，用户几小时后才看到时可能已被约走。
 // 机制：周末/祝日新空位出现时自动登记为持续推送，每隔 PERSISTENT_PUSH_INTERVAL_MINUTES
 // （默认 10 分钟，可 /set 修改）重推一次，直到空位消失、被约走、日期已过，或用户点铃铛关闭。
-// 状态只存在内存里：monitor 重启后登记会丢，但旧消息上的铃铛仍可重新登记（toggle 未登记时
-// 会从当前空位反查并新建），不会因此永久丢掉开关。
+// 登记落盘持久化（data/persistentPush.json，用户 2026-12-10 定）：monitor 重启后在
+// loadState 恢复登记，开/关状态一并保存——点铃铛或「🔕 关闭这批推送」关掉的条目
+// 重启后保持关闭，不复活。启动后与首轮扫描对账：空位已消失/已开场的登记静默注销，
+// 不推已经没了的空位；还在的按原节律恢复重推。
 // 全局开关：PERSISTENT_PUSH_ENABLED（global 配置，/set global:PERSISTENT_PUSH_ENABLED false
-// 关闭，平台配置同名 key 可单独覆盖）。单空位的铃铛关闭只是内存状态，空位在扫描里
-// 闪退/重现（或重启后点旧铃铛）都会被重新登记为开启；全局开关写盘持久化，
+// 关闭，平台配置同名 key 可单独覆盖）。全局开关写盘持久化，
 // 重启/重新部署后依然生效。关闭时：不再新登记、已登记的不重推（登记保留，重新开启后恢复）。
 // 已预订防重推：发送前查预订记录（fetchBookedSlotKeys），已订掉的注销不推；monitor 自身
 // 预订成功时另走 cleanupAfterBooked 即时清理。手动按钮预订（telegram-bot 直连预订机）
@@ -609,13 +635,16 @@ function armPersistentPush(slot, platform) {
     pushCount: 0, enabled: true
   })
   console.log(`[持续推送] 登记 ${slot.platform || platform} ${slot.place} ${slot.dateDisplay || slot.date} ${slot.time}`)
+  savePersistentPush()
   return true
 }
 
 function removePersistentPushByUid(uid) {
+  let changed = false
   for (const [ucode, entry] of persistentPush) {
-    if (entry.slot.uid === uid) persistentPush.delete(ucode)
+    if (entry.slot.uid === uid) { persistentPush.delete(ucode); changed = true }
   }
+  if (changed) savePersistentPush()
 }
 
 // 预订成功后的即时清理：注销该空位的持续推送/延迟抢登记，并把它摘出当前空位列表，
@@ -623,12 +652,14 @@ function removePersistentPushByUid(uid) {
 // lastSet 不动：diff 语义保持原样，下一轮扫描自然以 removed 收尾。
 function cleanupAfterBooked(slot) {
   if (!slot) return
+  const persistentSizeBefore = persistentPush.size
   removePersistentPushByUid(slot.uid)
   if (slot.ucode) {
     persistentPush.delete(slot.ucode)
     delayedAutoBook.delete(slot.ucode)
     currentSlotMap.delete(slot.ucode)
   }
+  if (persistentPush.size !== persistentSizeBefore) savePersistentPush()
   currentData = currentData.filter(s => s.uid !== slot.uid)
 }
 
@@ -657,6 +688,7 @@ function togglePersistentPush(id) {
     entry.enabled = !entry.enabled
     if (entry.enabled) entry.nextPushAt = Date.now() + getPersistentIntervalMs(entry.platform)
     console.log(`[持续推送] ${entry.enabled ? '开启' : '关闭'} ${entry.slot.place} ${entry.slot.dateDisplay || entry.slot.date} ${entry.slot.time}`)
+    savePersistentPush()
     return { enabled: entry.enabled, slot: entry.slot }
   }
   const slot = resolvePersistentSlot(id)
@@ -668,7 +700,27 @@ function togglePersistentPush(id) {
     pushCount: 0, enabled: true
   })
   console.log(`[持续推送] 开启 ${slot.place} ${slot.dateDisplay || slot.date} ${slot.time}`)
+  savePersistentPush()
   return { enabled: true, slot }
+}
+
+// 启动恢复对账（loadState 从磁盘恢复登记后、首轮扫描完成时调用一次）：
+// 空位已不在当前集合（monitor 停机期间被订走/下架）或已开场的登记静默注销，
+// 不推已经没了的空位；还在的保留（含关闭状态），由 tick 按原节律恢复重推。
+// 恢复条目的 nextPushAt 若已过期（停机期间到点过），首个 tick 即按到期处理推一次。
+function reconcileRestoredPersistentPush() {
+  if (persistentPush.size === 0) return
+  const now = Date.now()
+  let dropped = 0
+  for (const [ucode, entry] of persistentPush) {
+    const current = currentSlotMap.get(ucode)
+    if (!current) { persistentPush.delete(ucode); dropped++; continue }
+    const start = parseSlotStartDateTimeSafe(current)
+    if (start && start.getTime() < now) { persistentPush.delete(ucode); dropped++; continue }
+    entry.slot = current
+  }
+  if (dropped > 0) savePersistentPush()
+  console.log(`[持续推送] 恢复对账：注销失效 ${dropped} 条，保留 ${persistentPush.size} 条`)
 }
 
 // 每 60s 由定时器调用：到期的登记重推一次；空位已消失或日期已过则静默注销
@@ -677,6 +729,7 @@ async function checkPersistentPush() {
   // 放号日静默窗口（11:45–12:10）：暂停持续推送（登记保留，窗口后下一轮继续）
   if (isReleaseQuietWindow()) return
   const now = Date.now()
+  let persistentDirty = false // 本轮有注销/计数变更时末尾统一落盘
   const dueEntries = []
   for (const [ucode, entry] of persistentPush) {
     if (!entry.enabled) continue
@@ -686,9 +739,9 @@ async function checkPersistentPush() {
     if (runtime[entry.platform]?.paused) continue
     if (config.getPlatform(entry.platform)?.enabled === false) continue
     const current = currentSlotMap.get(ucode)
-    if (!current) { persistentPush.delete(ucode); continue }
+    if (!current) { persistentPush.delete(ucode); persistentDirty = true; continue }
     const start = parseSlotStartDateTimeSafe(current)
-    if (start && start.getTime() < now) { persistentPush.delete(ucode); continue }
+    if (start && start.getTime() < now) { persistentPush.delete(ucode); persistentDirty = true; continue }
     if (now < entry.nextPushAt) continue
     entry.slot = current
     // 放号前只推一次：放号月 slot 在放号时刻前不重推（登记保留，放号后自动恢复）
@@ -707,12 +760,14 @@ async function checkPersistentPush() {
       bookedKeys = await fetchBookedSlotKeys()
     } catch (e) {
       console.log(`[持续推送] 预订记录查询失败，本轮不推: ${e.message}`)
+      if (persistentDirty) savePersistentPush()
       return
     }
     for (let i = dueEntries.length - 1; i >= 0; i--) {
       const { ucode, current } = dueEntries[i]
       if (isSlotBooked(current, bookedKeys)) {
         persistentPush.delete(ucode)
+        persistentDirty = true
         console.log(`[持续推送] 已预订，注销 ${current.platform} ${current.place} ${current.dateDisplay || current.date} ${current.time}`)
         dueEntries.splice(i, 1)
       }
@@ -741,16 +796,17 @@ async function checkPersistentPush() {
       console.log(`[持续推送] ${platform} 重推 ${slots.length} 条`)
       for (const d of slots) {
         const entry = persistentPush.get(d.ucode)
-        if (entry) { entry.pushCount += 1; entry.nextPushAt = Date.now() + getPersistentIntervalMs(platform) }
+        if (entry) { entry.pushCount += 1; entry.nextPushAt = Date.now() + getPersistentIntervalMs(platform); persistentDirty = true }
       }
     } catch (e) {
       console.log(`[持续推送] ${platform} 发送失败:`, e.message)
       for (const d of slots) {
         const entry = persistentPush.get(d.ucode)
-        if (entry) entry.nextPushAt = Date.now() + getPersistentIntervalMs(platform)
+        if (entry) { entry.nextPushAt = Date.now() + getPersistentIntervalMs(platform); persistentDirty = true }
       }
     }
   }
+  if (persistentDirty) savePersistentPush()
 }
 
 // ========================
@@ -1167,6 +1223,7 @@ function toggleBatchPush(batchId) {
     entry.enabled = target
     if (target) entry.nextPushAt = Date.now() + getPersistentIntervalMs(entry.platform)
   }
+  savePersistentPush()
   console.log(`[批次推送] 已${target ? '开启' : '关闭'} ${entries.length} 个空位的持续推送（批次 ${batchId}）`)
   return { success: true, enabled: target, count: entries.length }
 }
@@ -3499,6 +3556,9 @@ async function start() {
   for (const name of names) {
     await scanPlatform(name)
   }
+
+  // 持续推送登记恢复对账：落盘恢复的登记与首轮扫描结果核对，失效的静默注销
+  reconcileRestoredPersistentPush()
 
   // 各平台独立定时器
   for (const name of names) {
