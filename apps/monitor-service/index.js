@@ -1144,7 +1144,7 @@ async function maybeSendPushToggle(bot, chatId, slots) {
   pushBatches.set(batchId, { ucodes: batchSlots.map(d => d.ucode), createdAt: Date.now() })
   while (pushBatches.size > 50) pushBatches.delete(pushBatches.keys().next().value)
   try {
-    await bot.sendMessage(chatId, `📣 本轮周末/祝日空位推送了 ${batchSlots.length} 个。嫌这一批太吵，可以关掉这批空位的持续推送（不影响其它空位）。`, {
+    await bot.sendMessage(chatId, `📣 本轮周末/祝日空位推送了 ${batchSlots.length} 个。`, {
       reply_markup: { inline_keyboard: [[{ text: '🔕 关闭这批推送', callback_data: `push_toggle_${batchId}` }]] }
     })
   } catch (e) {
