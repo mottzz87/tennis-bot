@@ -69,6 +69,17 @@ class FileStorage extends Storage {
   async saveAutoBooked(uids) {
     this._writeJSON('autoBooked.json', [...uids])
   }
+
+  // ========================
+  // PersistentPush（持续推送登记：[{ slot, platform, nextPushAt, pushCount, enabled }]，开/关状态一并落盘）
+  // ========================
+  async getPersistentPush() {
+    return this._readJSON('persistentPush.json', [])
+  }
+
+  async savePersistentPush(entries) {
+    this._writeJSON('persistentPush.json', entries)
+  }
 }
 
 module.exports = FileStorage

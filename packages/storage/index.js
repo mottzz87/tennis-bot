@@ -11,6 +11,8 @@ class Storage {
   async saveReminderIndex(index) { throw new Error('Not implemented') }
   async getAutoBooked() { throw new Error('Not implemented') }
   async saveAutoBooked(uids) { throw new Error('Not implemented') }
+  async getPersistentPush() { throw new Error('Not implemented') }
+  async savePersistentPush(entries) { throw new Error('Not implemented') }
 }
 
 module.exports = Storage
