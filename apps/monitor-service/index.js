@@ -56,7 +56,7 @@ const {
   isReleaseWindow, matchReleaseReminderMoment,
   parseTimeSafe, normalizeTimeRange, delayedGrabWaitMs, rainVerdictForWindow,
   parseTimeRangeMinutes, evaluateGrabGuard, filterCrossVenueOverlaps, isSuspiciousScanDrop, isPersistentPushEnabled,
-  isSlotBooked, isReleaseWeekendScanWindow, RELEASE_WEEKEND_SCAN_START_MIN,
+  isSlotBooked, partitionSlotsByBookedRecords, isReleaseWeekendScanWindow, RELEASE_WEEKEND_SCAN_START_MIN,
   mergeScanBaseline, countWeekendUids
 } = require('@tennis-bot/utils')
 const { createTransitionTracker, formatDurationShort } = require('@tennis-bot/utils/log-timestamp')
@@ -975,6 +975,41 @@ async function fetchBookedSlotKeys() {
     if (rec.ucode) keys.add(rec.ucode)
   }
   return keys
+}
+
+// /run 即时视图的已预订剔除（2026-12-10 用户实测）：手动按钮预订走 telegram-bot
+// 直连预订机，不经过 monitor，cleanupAfterBooked 覆盖不到；订后静默重扫又要等
+// 一整轮扫描（江户川约 2 分钟，忙时还排队），这段时间 /run 把刚订掉的空位
+// 当现势原样推出（12:52 订成 E/F 两面，12:54 /run 仍在列，12:56 重扫才消失）。
+// 预订记录在下单成功时即已落盘，所以在即时推送合成处直接拿预订记录过滤：
+// 命中（口径见 utils.partitionSlotsByBookedRecords）的空位不仅本轮不推，还仿
+// cleanupAfterBooked 从 currentSlotMap/currentData 摘除（lastSet 不动，下一轮
+// 扫描自然以 removed 收尾；取消预订后空位由后续扫描自然回填，不做即时恢复）。
+// 拉取失败 fail-safe：保持现势原样推送，只记一行日志——宁可短时多推一条旧
+// 空位，也不能因接口异常把整表误杀。
+async function evictBookedFromRunSlots(slots, platformName) {
+  if (!slots.length) return slots
+  let records
+  try {
+    // 短超时：/run 是秒回路径，booking 内网正常毫秒级返回；异常时宁可 fail-safe
+    // 原样推，也不要被默认 15s 超时拖住。
+    const json = await httpGetJson(`${BOOKING_HOST}/api/booked`, 5000)
+    if (!json || !Array.isArray(json.slots)) throw new Error('预订记录接口返回异常')
+    records = json.slots
+  } catch (e) {
+    console.log(`[手动] ${platformName} 预订记录拉取失败，即时推送保持现势: ${e.message}`)
+    return slots
+  }
+  const { kept, booked } = partitionSlotsByBookedRecords(slots, records)
+  if (booked.length > 0) {
+    const bookedUids = new Set(booked.map(s => s.uid))
+    for (const s of booked) {
+      if (s.ucode) currentSlotMap.delete(s.ucode)
+    }
+    currentData = currentData.filter(s => !bookedUids.has(s.uid))
+    console.log(`[手动] ${platformName} 即时剔除已预订空位 ${booked.length} 个：${booked.map(s => `${formatPlaceCourt(s.place, s.court)} ${s.dateDisplay || s.date} ${s.time}`).join('、')}`)
+  }
+  return kept
 }
 
 function fmtMinutes(min) {
@@ -2465,7 +2500,9 @@ async function runManualPush(platformName, options = {}) {
   // 状态消息组收尾回报：results=已推送结果 / empty=无结果 / error=失败
   let outcome = 'error'
   try {
-    const slots = [...currentSlotMap.values()].filter(s => s.platform === platformName)
+    const current = [...currentSlotMap.values()].filter(s => s.platform === platformName)
+    // 合成处先剔除预订记录已命中的空位（自家刚订成的不能再当现势推出）
+    const slots = await evictBookedFromRunSlots(current, platformName)
     console.log(`[手动] ${platformName} 即时推送当前空位 ${slots.length} 个`)
     const weekendOnly = releaseReminder || inReleaseWindow(platformName)
     const title = releaseReminder ? '⏰ 放号 · 周末/祝日空位（到点再点预约）' : undefined

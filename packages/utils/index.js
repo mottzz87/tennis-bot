@@ -511,6 +511,81 @@ function isSlotBooked(slot, bookedKeys) {
   return false
 }
 
+// 预订记录的结构化匹配口径（/run 即时视图剔除已订空位用，2026-12-10）：
+// uid/ucode 精确命中之外，再按「同平台 + 同日 + 同场地 + 同面 + 时间重叠」
+// 判定。官网同步进来的记录 place/court 原始串可能与扫描空位不完全同形
+// （如 court 带场馆前缀「水辺テニスＤ面」vs 扫描侧「Ｄ面」），uid 拼串对不上
+// 时靠这层兜底。面标识归一：全半角统一后取「字母+面」的字母（如 Ｅ面→LE）、
+// 数字编号（第3コート→N3、C1→LC1 这类字母+数字原样），都提取不出时退回
+// 整串比较——两边同一规则，不会把不同的面误配到一起。
+function bookedCourtKey(court) {
+  const s = String(court || '')
+    .replace(/[Ａ-Ｚａ-ｚ０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .replace(/　/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase()
+  const letter = s.match(/([A-Z])\s*面/)
+  if (letter) return `L${letter[1]}`
+  const numbered = s.match(/(\d+)\s*(?:コート|面|COURT)/)
+  if (numbered) return `N${Number(numbered[1])}`
+  return `S:${s}`
+}
+
+function buildBookedMatchers(records) {
+  const uids = new Set()
+  const ucodes = new Set()
+  const structs = []
+  for (const rec of Array.isArray(records) ? records : []) {
+    if (!rec) continue
+    if (rec.uid) uids.add(rec.uid)
+    if (rec.ucode) ucodes.add(rec.ucode)
+    const dayKey = parseSlotDayKey(rec)
+    const range = parseTimeRangeMinutes(rec.time)
+    if (!dayKey || !range) continue
+    structs.push({
+      dayKey,
+      range,
+      placeKey: normalizeText(rec.place),
+      courtKey: bookedCourtKey(rec.court),
+      platform: rec.platform || ''
+    })
+  }
+  return { uids, ucodes, structs }
+}
+
+// 空位是否命中任一预订记录（精确或结构化口径，见上）。
+function isSlotBookedByRecords(slot, matchers) {
+  if (!slot || !matchers) return false
+  if (slot.uid && matchers.uids.has(slot.uid)) return true
+  if (slot.ucode && matchers.ucodes.has(slot.ucode)) return true
+  const dayKey = parseSlotDayKey(slot)
+  const range = parseTimeRangeMinutes(slot.time)
+  if (!dayKey || !range) return false
+  const placeKey = normalizeText(slot.place)
+  const courtKey = bookedCourtKey(slot.court)
+  for (const m of matchers.structs) {
+    if (m.dayKey !== dayKey) continue
+    if (m.platform && slot.platform && m.platform !== slot.platform) continue
+    if (m.placeKey !== placeKey) continue
+    if (m.courtKey !== courtKey) continue
+    if (range.start < m.range.end && m.range.start < range.end) return true
+  }
+  return false
+}
+
+// 把空位列表按预订记录分成 { kept, booked }（纯函数）。
+function partitionSlotsByBookedRecords(slots, records) {
+  const matchers = buildBookedMatchers(records)
+  const kept = []
+  const booked = []
+  for (const s of Array.isArray(slots) ? slots : []) {
+    if (isSlotBookedByRecords(s, matchers)) booked.push(s)
+    else kept.push(s)
+  }
+  return { kept, booked }
+}
+
 // uid（place_court_date_time）内嵌的 ISO 日期是否周末/祝日。
 // uid 的段数不固定（place 名将来可能带下划线），按「首个 YYYY-MM-DD 段」定位日期。
 function isWeekendOrHolidayUid(uid) {
@@ -602,6 +677,8 @@ module.exports = {
   isSuspiciousScanDrop,
   isPersistentPushEnabled,
   isSlotBooked,
+  isSlotBookedByRecords,
+  partitionSlotsByBookedRecords,
   isWeekendOrHolidayUid,
   countWeekendUids,
   isReleaseWeekendScanWindow,
