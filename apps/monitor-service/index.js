@@ -2313,41 +2313,36 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
     }
     const platformConfig = config.getPlatform(platform)
     const picked = weekendOnly ? slots.filter(d => isWeekendOrHoliday(d)) : slots
-    const list = sortSlots(picked).slice(0, maxPush)
+    // 优先档（用户 2026-12-11）：周末/祝日全天 + 平日 19:00 起——永远置顶
+    // 直接铺按钮、不折叠、不受 MAX_PUSH 截断；其余才按场地折叠
+    const isPriority = d => isWeekendOrHoliday(d) || String(d.start || d.time || '') >= '19:00'
+    const priority = sortWeekendOrHolidayFirst(picked.filter(isPriority))
+    const others = sortSlots(picked.filter(d => !isPriority(d)))
+      .slice(0, Math.max(0, maxPush - priority.length))
+    const list = [...priority, ...others]
     if (list.length === 0) continue
+    const placeHeader = (place, n) => title
+      ? `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(place)} ${placeShort(place)}（${n} 个）`
+      : ''
 
-    // 按场地分组（空位多的场地一个"查看空位"按钮；场地内硬地/人工芝在摘要行内联）
+    if (priority.length > 0) {
+      await sendBookButtons(botInstance, chatId, priority,
+        title ? `${title}\n━━━━━━━━━━━━━━\n⭐ 周末/祝日 + 平日 19 点起（${priority.length} 个）` : '')
+    }
+
+    // 其余按场地分组（空位多的场地一个"查看空位"按钮）
     const byPlace = new Map()
-    for (const d of list) {
+    for (const d of others) {
       if (!byPlace.has(d.place)) byPlace.set(d.place, [])
       byPlace.get(d.place).push(d)
     }
     const places = [...byPlace.keys()]
-
-    // 单场地且空位少 → 直接全部 book 按钮（周末在前，保持一键预约）
-    if (places.length === 1 && list.length <= MAX_INLINE_BUTTONS) {
-      await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(list), title)
-      sentCount += list.length
-      continue
-    }
-
-    // 多场地 → 两级导航：第一个场地直接给 book 按钮（周末在前），其余场地：
-    //   空位少（≤ MAX_INLINE_BUTTONS）→ 直接铺 book 按钮；空位多 → "查看空位"按钮（点击只显示本次推送的 slot）
-    const firstPlace = places[0]
-    const firstSlots = sortWeekendOrHolidayFirst(byPlace.get(firstPlace))
-    // 全量推送（title 非空）恢复原版「标题 + 场地行」；新增推送（title=''）不带提示行
-    const placeHeader = (place, n) => title
-      ? `${title}\n━━━━━━━━━━━━━━\n${placeEmoji(place)} ${placeShort(place)}（${n} 个）`
-      : ''
-    await sendBookButtons(botInstance, chatId, firstSlots, placeHeader(firstPlace, byPlace.get(firstPlace).length))
-
-    const rest = places.slice(1)
-    for (const p of rest.filter(p => byPlace.get(p).length <= MAX_INLINE_BUTTONS)) {
+    for (const p of places.filter(p => byPlace.get(p).length <= MAX_INLINE_BUTTONS)) {
       const pSlots = byPlace.get(p)
       await sendBookButtons(botInstance, chatId, sortWeekendOrHolidayFirst(pSlots), placeHeader(p, pSlots.length))
     }
 
-    const collapsed = rest.filter(p => byPlace.get(p).length > MAX_INLINE_BUTTONS)
+    const collapsed = places.filter(p => byPlace.get(p).length > MAX_INLINE_BUTTONS)
     if (collapsed.length > 0) {
       const restRows = collapsed.map(p => placeSummaryLine(p, byPlace.get(p), platformConfig))
       const restButtons = collapsed.map(p => [{
