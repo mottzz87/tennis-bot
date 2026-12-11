@@ -1648,7 +1648,10 @@ function poolButtonLabel(d, designated) {
   if (court.startsWith(venue)) court = court.slice(venue.length)
   // スポーツランド短名是「江户川」，官网面名带ランド前缀（ランドＢ面）→ 只留面
   if (court.startsWith('ランド')) court = court.slice('ランド'.length)
-  const parts = [venue, court, shortTimeRange(d.time)].filter(Boolean)
+  const m = String(d.time || '').match(/^(\d+):(\d+)-(\d+):(\d+)$/)
+  const hours = m ? ((+m[3] * 60 + +m[4]) - (+m[1] * 60 + +m[2])) / 60 : null
+  const dur = hours && hours > 0 ? `${Number.isInteger(hours) ? hours : hours.toFixed(1)}h` : ''
+  const parts = [venue, court, shortTimeRange(d.time), dur].filter(Boolean)
   return `${designated ? '✓ ' : ''}${parts.join(' · ')}`
 }
 
