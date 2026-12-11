@@ -701,7 +701,7 @@ function buildTimeNextPayload(harvest, slotData) {
  *   Next 已发出但结果不明的情况与 UI 路径的「结果无法确认」同级，
  *   后续由官网预约同步对账兜底）。
  */
-async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
+async function submitViaApi({ req, page, html: htmlArg, platformConfig = {}, dryRun = false }) {
   // 分段计时（毫秒）：随返回值带出 timings { validateMs, nextMs }（未达
   // 阶段为 null），仅供日常路径打一行计时汇总用；放号链忽略此附加字段，
   // 本函数的判定/请求行为不因此改变。
@@ -739,6 +739,12 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {} }) {
       return { ok: false, stage: 'validate', kind: 'technical', message: `Validate 未通过（Result=${v.result || '?'}）${v.message ? ': ' + v.message : ''}`, timings }
     }
 
+    // 演练（DRY_RUN，用户 2026-12-11 硬约束）：Validate 通过即停，
+    // 绝不发最后提交 Next。kind='dry-run' 供调用方识别并禁止一切回退提交。
+    if (dryRun) {
+      console.log('[edogawa] 演练 DRY_RUN：Validate 通过，最后一步之前停下，未提交')
+      return { ok: false, dryRun: true, stage: 'dry-run', kind: 'dry-run', message: '演练：Validate 通过，未提交', timings }
+    }
     nextStartedAt = Date.now()
     const nRes = await req(`${DETAIL_PATH}/Next`, {
       method: 'POST',
