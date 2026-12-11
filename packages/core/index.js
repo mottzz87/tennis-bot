@@ -59,7 +59,8 @@ function filterSlotsByRules(data, rules) {
   const PLACE_FILTER = rules.PLACE_FILTER || []
   const COURT_GROUP_FILTER = rules.COURT_GROUP_FILTER || []
   // 场地晚场排除（用户 2026-12-11：江户川=スポーツランド 17 点后不要）：
-  // PLACE_EXCLUDE_AFTER: ["スポーツランド@17:00"] = 该场地开始时间 >= 17:00 全剔除（不限星期）
+  // PLACE_EXCLUDE_AFTER: ["スポーツランドＣ面@17:00"] = 该场地该面开始时间 >= 17:00 剔除（不限星期）；
+  // 不写面（如 "スポーツランド@17:00"）= 整场地剔除
   const PLACE_EXCLUDE_AFTER = (rules.PLACE_EXCLUDE_AFTER || []).map(s => {
     const [place, after] = String(s).split('@')
     return { place: (place || '').trim(), after: (after || '').trim() }
@@ -94,7 +95,13 @@ function filterSlotsByRules(data, rules) {
     }
 
     for (const ex of PLACE_EXCLUDE_AFTER) {
-      if (String(d.place || '').includes(ex.place) && String(d.start || d.time || '') >= ex.after) return false
+      const courtPart = ex.place.match(/[Ａ-ＺA-Z]面$/)?.[0] || ''
+      const placePart = courtPart ? ex.place.slice(0, -courtPart.length) : ex.place
+      const courtNorm = String(d.court || '').replace(/[Ａ-Ｚ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+      const courtPartNorm = courtPart.replace(/[Ａ-Ｚ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+      if (String(d.place || '').includes(placePart)
+        && (!courtPart || courtNorm.includes(courtPartNorm))
+        && String(d.start || d.time || '') >= ex.after) return false
     }
 
     // 场地组过滤（如 AUTO_COURT_GROUP: ["硬地"]，只自动抢硬地）
