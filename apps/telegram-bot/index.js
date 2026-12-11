@@ -1231,7 +1231,7 @@ async function buildReleaseTargetsView(d) {
   const targets = d.targets || []
   const lines = targets.map(t => `· ${t.dateDisplay || t.date} ${t.time || ''} ${t.place || ''}${t.court || ''}`)
   const poolText = d.pool
-    ? `候选池：${d.pool.count} 个（${fmtPoolAsOfText(d.pool.weekendAsOf, d.pool.weekdayAsOf, d.pool.generatedAt)}）`
+    ? `候选池：${d.pool.count} 个 · 可指定 ${d.pool.displayCount ?? '-'} 个（周末/祝日 ${d.pool.weekendCount ?? '-'} + 平日 19 点起 ${d.pool.displayCount != null && d.pool.weekendCount != null ? d.pool.displayCount - d.pool.weekendCount : '-'}）（${fmtPoolAsOfText(d.pool.weekendAsOf, d.pool.weekdayAsOf, d.pool.generatedAt)}）`
     : '候选池：尚未生成（扫描到下月格子后自动生成）'
   // 名单已空但当月有存档 = 窗口已结束自动归档，如实说明（PR #40）
   const archivedText = targets.length === 0 && d.archivedCount > 0

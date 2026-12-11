@@ -3481,6 +3481,9 @@ const server = http.createServer(async (req, res) => {
         pool: pool ? {
           generatedAt: pool.generatedAt,
           count: (pool.slots || []).length,
+          // 可指定数 = 池子展示口径（周末/祝日全天 + 平日 19:00 起），名单视图显示用
+          displayCount: (pool.slots || []).filter(d => isWeekendOrHoliday(d) || String(d.start || d.time || '') >= '19:00').length,
+          weekendCount: (pool.slots || []).filter(d => isWeekendOrHoliday(d)).length,
           weekendAsOf: pool.slices?.weekend?.refreshedAt || null,
           weekdayAsOf: pool.slices?.weekday?.refreshedAt || null
         } : null
