@@ -98,10 +98,34 @@ const linkedSyncGate = createLinkedSyncGate()
 // ========================
 let _defaultBot = null
 
+// Telegram 发送网络重试：api.telegram.org 偶发连接超时（EFATAL AggregateError
+// ETIMEDOUT，polling_error 同源）会让连发消息（如候选池）中途抛错到用户面前。
+// 只重试网络类错误 2 次（1s/3s 退避），业务错误（chat not found 等）原样抛。
+function wrapSendRetry(bot) {
+  if (!bot || bot._sendRetryWrapped) return bot
+  bot._sendRetryWrapped = true
+  const orig = bot.sendMessage.bind(bot)
+  bot.sendMessage = async (...args) => {
+    let lastErr
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { return await orig(...args) } catch (e) {
+        lastErr = e
+        const code = e && (e.code || e.cause?.code)
+        const net = code === 'EFATAL' || code === 'ETIMEDOUT' || code === 'ECONNRESET' || /AggregateError|ETIMEDOUT|ECONNRESET|socket hang up/i.test(String(e && e.message || ''))
+        if (!net || attempt === 2) throw e
+        console.log(`[telegram] 发送网络错误重试 ${attempt + 1}/2: ${e.message}`)
+        await new Promise(r => setTimeout(r, attempt === 0 ? 1000 : 3000))
+      }
+    }
+    throw lastErr
+  }
+  return bot
+}
+
 function getDefaultBot() {
   if (!process.env.BOT_TOKEN) return null
   if (!_defaultBot) {
-    _defaultBot = new TelegramBot(process.env.BOT_TOKEN, { polling: false })
+    _defaultBot = wrapSendRetry(new TelegramBot(process.env.BOT_TOKEN, { polling: false }))
   }
   return _defaultBot
 }
@@ -275,7 +299,7 @@ function getBotForPlatform(platformName) {
   const token = getPlatformBotToken(platformName)
   if (token) {
     if (_platformBots.has(token)) return _platformBots.get(token)
-    const b = new TelegramBot(token, { polling: false })
+    const b = wrapSendRetry(new TelegramBot(token, { polling: false }))
     _platformBots.set(token, b)
     return b
   }
