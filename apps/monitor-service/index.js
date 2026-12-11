@@ -814,8 +814,6 @@ async function checkPersistentPush() {
         '✨ 有新场地定时推送'
       )
       await maybeSendPushToggle(botInstance, chatId, slots)
-      // 持续推送也是一个推送面：登记「推过」，消失时才报已被预约
-      markSlotsPushed(slots)
       // PR #58：发送侧补日志打点——重推发了完全不落日志时无从回溯/证实
       console.log(`[持续推送] ${platform} 重推 ${slots.length} 条`)
       for (const d of slots) {
@@ -1318,6 +1316,9 @@ async function sendBookButtons(bot, chatId, slots, header) {
       ? (i === 0 ? headText : `${headText}\n（第 ${i / MAX_INLINE_BUTTONS + 1} 页）`)
       : formatSlotText(part[0], getPlatformConfig(part[0].place))
     await bot.sendMessage(chatId, h, { reply_markup: { inline_keyboard: rows } })
+    // 只登记真正露面的按钮（用户 2026-12-11：折叠进「查看空位」的没见过，
+    // 被订走却报已被预约）——登记收进发送函数，折叠快照不走这里
+    markSlotsPushed(part)
   }
 }
 
@@ -2314,8 +2315,6 @@ async function sendTelegram(data, version, title = '🆕 可预约（点击直�
     const picked = weekendOnly ? slots.filter(d => isWeekendOrHoliday(d)) : slots
     const list = sortSlots(picked).slice(0, maxPush)
     if (list.length === 0) continue
-    // 实际进入推送名单（含折叠场地的查看空位快照）→ 登记「推过」，消失时才报已被预约
-    markSlotsPushed(list)
 
     // 按场地分组（空位多的场地一个"查看空位"按钮；场地内硬地/人工芝在摘要行内联）
     const byPlace = new Map()
