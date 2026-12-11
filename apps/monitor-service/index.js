@@ -1634,15 +1634,15 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
   const designated = releaseTargetStore.list(releaseMonth)
   const designatedUcodes = new Set(designated.map(d => d.ucode))
   // 展示瘦身（2026-12-11 用户反馈刷屏）：池子口径不变（复核/指定仍按全池），
-  // 展示只留周末/祝日全天 + 平日 17:00 后——平日白天档占池子近七成，
+  // 展示只留周末/祝日全天 + 平日 19:00 起（17/18 点开的也不要，用户 2026-12-11）——平日白天档占池子近七成，
   // 全推出来按钮截断、信息看不全。已指定的平日白天条目仍在汇总里如实标注。
-  const displayPool = pool.filter(d => isWeekendOrHoliday(d) || String(d.start || d.time || '') >= '17:00')
+  const displayPool = pool.filter(d => isWeekendOrHoliday(d) || String(d.start || d.time || '') >= '19:00')
   const weCount = displayPool.filter(d => isWeekendOrHoliday(d)).length
   const asOf = fmtPoolAsOf(releaseTargetStore.getPool(releaseMonth))
   try {
     await b.sendMessage(
       chatId,
-      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位，下面只展示周末/祝日 + 平日 17 点后共 ${displayPool.length} 个（周末/祝日 ${weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n⭐ = 按自动规则会选的（仅供参考）。当前已指定 ${designated.length} 个。`,
+      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位，下面只展示周末/祝日 + 平日 19 点起共 ${displayPool.length} 个（周末/祝日 ${weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n⭐ = 按自动规则会选的（仅供参考）。当前已指定 ${designated.length} 个。`,
       { parse_mode: 'Markdown' }
     )
   } catch (e) { console.log(`[放号指定] ${name} 池子头消息发送失败:`, e.message) }
