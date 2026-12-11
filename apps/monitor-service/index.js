@@ -69,7 +69,8 @@ const {
   ReleaseTargetStore, buildCandidatePool, sortDesignatedTargets, resolveDesignatedGrabList,
   judgeDesignatedSync, DesignatedAbsenceTracker,
   REASON_GRAB_OUTCOME, REASON_SYNC_REMOVE,
-  RESULT_BOOKED, RESULT_TAKEN, RESULT_FAILED, RESULT_REVIEW_DROPPED, RESULT_TAKEN_PRE_WINDOW
+  RESULT_BOOKED, RESULT_TAKEN, RESULT_FAILED, RESULT_REVIEW_DROPPED, RESULT_TAKEN_PRE_WINDOW,
+  RESULT_SKIPPED_CAP, countGrabSuccess, nextGrabWave
 } = require('./release-targets')
 
 const DATA_DIR = process.env.MONITOR_DATA_DIR || path.resolve(__dirname, '../../data')
@@ -1876,6 +1877,47 @@ async function runParallelReleaseGrab(targets, name, { retry = true } = {}) {
   return results
 }
 
+
+// 尝试一波目标（替补分波共用）：有预热会话走单会话批量链，否则常规并行。
+// 返回 { results, viaBatch, wholesaleFailed }，results 与 subset 一一对应。
+// 批量整体失败（网络/超时）标 wholesaleFailed：调用方不再继续下一波/尾部，
+// 沿用「不重跑防重复下单」stance。预热会话不存在时回退并行（与旧行为一致）。
+async function attemptGrabTargets(subset, name, { hasPrepared = false, retry = true } = {}) {
+  if (!hasPrepared) {
+    return { results: await runParallelReleaseGrab(subset, name, { retry }), viaBatch: false, wholesaleFailed: false }
+  }
+  const batchRes = await callBookingServiceBatch(subset, name).catch(e => ({ success: false, message: e.message }))
+  if (batchRes && batchRes.noParkedSession) {
+    console.log(`[放号抢] ${name} 预热会话不存在，回退到常规并行抢场`)
+    return { results: await runParallelReleaseGrab(subset, name, { retry }), viaBatch: false, wholesaleFailed: false }
+  }
+  if (batchRes && Array.isArray(batchRes.results)) {
+    const byUid = new Map()
+    for (const r of batchRes.results) {
+      const slot = r.slot || {}
+      if (slot.uid) byUid.set(slot.uid, r)
+      if (slot.ucode) byUid.set(slot.ucode, r)
+    }
+    const results = subset.map(t => byUid.get(t.uid) || byUid.get(t.ucode) || { success: false, message: '批量结果中未找到该目标' })
+    for (let i = 0; i < subset.length; i++) {
+      if (results[i].success) {
+        autoBookedUIDs.add(subset[i].uid)
+        const dk = parseSlotDayKey(subset[i])
+        if (dk) autoBookedDayKeys.add(dk)
+        cleanupAfterBooked(subset[i])
+      }
+    }
+    saveAutoBooked()
+    return { results, viaBatch: true, wholesaleFailed: false }
+  }
+  console.log(`[放号抢] ${name} 批量调用失败：${batchRes?.message || '未知'}（不再并行重跑）`)
+  return {
+    results: subset.map(() => ({ success: false, message: batchRes?.message || '批量调用失败' })),
+    viaBatch: false,
+    wholesaleFailed: true
+  }
+}
+
 // 开抢失败分类（PR #50，仅决定名单去留，不影响抢单本身）：
 // 「已被抢走」= 明确业务终态——官网业务拒绝（kind:'business'，或批量链的
 // 「官网业务拒绝」文案）、已被预约/满员类（与 edogawa booking.js 内既有
@@ -1994,67 +2036,56 @@ async function runReleaseGrab(name) {
       }
       return
     }
-    console.log(`[放号抢] ${name} 开抢 ${targets.length} 个目标`)
+    // 成功上限（替补逻辑，2026-12-11）：RELEASE_REMINDER.TARGET_SUCCESS_COUNT
+    // 优先，其次 data 文件 successCap（POST /api/release/targets/cap 设置）；
+    // 都没有 = 不限制（旧行为一波全抢）。有上限时按「还差几个」分波：
+    // 主目标（priority 0）在前、替补（priority 1）在后，抢满即停，
+    // 未轮到的替补标 抢满未尝试（不算失败）。
+    const rrCap = Number(getReleaseReminderConfig(name)?.TARGET_SUCCESS_COUNT)
+    const successCap = Number.isInteger(rrCap) && rrCap > 0
+      ? rrCap
+      : releaseTargetStore.getSuccessCap(releaseMonth)
+    console.log(`[放号抢] ${name} 开抢 ${targets.length} 个目标${successCap ? `（成功上限 ${successCap}，含替补）` : ''}`)
     const prep = releasePrepared.get(name)
     const hasPrepared = prep && prep.dayKey === dayKey && prep.count > 0
+    if (hasPrepared) console.log(`[放号抢] ${name} 使用预热单会话顺序抢`)
     grabStartedAt = Date.now()
-    releaseMilestone(name, `开抢 开始 目标${targets.length}`)
-    let results
-    // PR #54 尾部轮的路径记忆：主轮经批量链拿到逐目标结果 / 批量调用整体失败
+    releaseMilestone(name, `开抢 开始 目标${targets.length}${successCap ? ` 上限${successCap}` : ''}`)
+    const results = new Array(targets.length).fill(null)
     let mainViaBatch = false
     let batchWholesaleFailed = false
-    if (hasPrepared) {
-      // 单会话顺序抢：一次调用，booking-service 内按优先级逐个抢（每批 1 个，一次申请只约一个）
-      console.log(`[放号抢] ${name} 使用预热单会话顺序抢 ${targets.length} 个目标`)
-      const batchRes = await callBookingServiceBatch(targets, name).catch(e => ({ success: false, message: e.message }))
-      if (batchRes && batchRes.noParkedSession) {
-        console.log(`[放号抢] ${name} 预热会话不存在，回退到常规并行抢场`)
-        results = await runParallelReleaseGrab(targets, name)
-      } else if (batchRes && Array.isArray(batchRes.results)) {
-        mainViaBatch = true
-        const byUid = new Map()
-        for (const r of batchRes.results) {
-          const s = r.slot || {}
-          if (s.uid) byUid.set(s.uid, r)
-          if (s.ucode) byUid.set(s.ucode, r)
-        }
-        results = targets.map(t => byUid.get(t.uid) || byUid.get(t.ucode) || { success: false, message: '批量结果中未找到该目标' })
-        for (let i = 0; i < targets.length; i++) {
-          if (results[i].success) {
-            autoBookedUIDs.add(targets[i].uid)
-            const dk = parseSlotDayKey(targets[i])
-            if (dk) autoBookedDayKeys.add(dk)
-            cleanupAfterBooked(targets[i])
-          }
-        }
-        saveAutoBooked()
-      } else {
-        // 批量调用本身失败（网络/超时等）：不再并行重跑，避免重复下单的不确定性
-        // （booking-service 内循环可能仍在跑；结果记为失败，日志为准）
-        batchWholesaleFailed = true
-        console.log(`[放号抢] ${name} 批量调用失败：${batchRes?.message || '未知'}（不再并行重跑）`)
-        results = targets.map(() => ({ success: false, message: batchRes?.message || '批量调用失败' }))
-      }
-    } else {
-      results = await runParallelReleaseGrab(targets, name)
+    const runWave = async (indices, retry) => {
+      const subset = indices.map(i => targets[i])
+      const out = await attemptGrabTargets(subset, name, { hasPrepared, retry })
+      indices.forEach((ti, k) => { results[ti] = out.results[k] })
+      if (out.viaBatch) mainViaBatch = true
+      if (out.wholesaleFailed) batchWholesaleFailed = true
+      return out
+    }
+    // 主轮分波：无上限一波全取；有上限每波只取还差的个数（绝不超抢）。
+    // 批量整体失败即停（结果不确定，不再烧替补，沿用防重复下单 stance）。
+    while (true) {
+      const wave = nextGrabWave(targets, results, successCap)
+      if (wave.length === 0) break
+      await runWave(wave, true)
+      if (batchWholesaleFailed) break
     }
     releaseGrabbedDay.set(name, dayKey)
-    // ===== PR #54 尾部重试（用户 2026-12-04 定版）=====
-    // 主队列跑完后，技术失败的目标移到队尾再跑一轮（每目标窗口内主 1 次 +
-    // 尾 1 次，连接层内部重试另计）。业务终态（已被抢走）不重试；会话级失败
-    // 不进尾部（逐个重跑只会烧目标，走既有会话重建）；批量调用整体失败不进
-    // 尾部（沿用「不重跑防重复下单」的既有 stance）；截止（OPEN_AT+30）前才
-    // 启动。尾部结果并回 results 后统一走下方分类与结果总结：尾部成功按订成
-    // 出名单，尾部再失败的留在名单、窗口结束归档「失败」，并列入总结。
+    // ===== PR #54 尾部重试（用户 2026-12-04 定版）+ 替补封顶 =====
+    // 技术失败移队尾再跑一轮；业务终态不重试；会话级失败不进尾部；
+    // 批量整体失败不进尾部；截止前才启动。有成功上限时：已抢满不尾部
+    // （防超抢），尾部每波只取还差的个数，抢满即停。
     {
-      const techIdx = []
+      let techIdx = []
       for (let i = 0; i < targets.length; i++) {
         const r = results[i]
-        if (!r.success && !r.dryRun && !isGrabTakenFailure(r)) techIdx.push(i)
+        if (r && !r.success && !r.dryRun && !isGrabTakenFailure(r)) techIdx.push(i)
       }
       if (techIdx.length > 0) {
         const sessionHits = techIdx.filter(i => isGrabSessionFailure(results[i]))
-        if (batchWholesaleFailed) {
+        if (successCap && countGrabSuccess(results) >= successCap) {
+          console.log(`[放号抢] ${name} 尾部轮跳过：已抢满上限 ${successCap}（${techIdx.length} 个技术失败留名单）`)
+        } else if (batchWholesaleFailed) {
           console.log(`[放号抢] ${name} 尾部轮跳过：批量调用整体失败（${techIdx.length} 个技术失败留名单）`)
         } else if (sessionHits.length > 0) {
           console.log(`[放号抢] ${name} 尾部轮跳过：含会话级失败（${sessionHits.map(i => milestoneSlotLabel(targets[i])).join('、')}），不逐个烧目标，留名单待会话重建`)
@@ -2062,51 +2093,45 @@ async function runReleaseGrab(name) {
           console.log(`[放号抢] ${name} 尾部轮跳过：已到开抢截止（${techIdx.length} 个技术失败留名单）`)
         } else {
           releaseMilestone(name, `开抢 尾部 开始 ${techIdx.length}个`)
-          const tailTargets = techIdx.map(i => targets[i])
-          let tailResults = null
-          if (mainViaBatch) {
-            const tailBatch = await callBookingServiceBatch(tailTargets, name).catch(e => ({ success: false, message: e.message }))
-            if (tailBatch && tailBatch.noParkedSession) {
-              console.log(`[放号抢] ${name} 尾部轮：预热会话不存在，回退并行单次`)
-              tailResults = await runParallelReleaseGrab(tailTargets, name, { retry: false })
-            } else if (tailBatch && Array.isArray(tailBatch.results)) {
-              const byUid = new Map()
-              for (const r of tailBatch.results) {
-                const s = r.slot || {}
-                if (s.uid) byUid.set(s.uid, r)
-                if (s.ucode) byUid.set(s.ucode, r)
-              }
-              tailResults = tailTargets.map(t => byUid.get(t.uid) || byUid.get(t.ucode) || { success: false, message: '批量结果中未找到该目标' })
-              for (let k = 0; k < tailTargets.length; k++) {
-                if (tailResults[k].success) {
-                  autoBookedUIDs.add(tailTargets[k].uid)
-                  const dk = parseSlotDayKey(tailTargets[k])
-                  if (dk) autoBookedDayKeys.add(dk)
-                  cleanupAfterBooked(tailTargets[k])
-                }
-              }
-              saveAutoBooked()
-            } else {
+          let tailOk = 0
+          let tailTried = 0
+          while (techIdx.length > 0) {
+            const need = successCap ? successCap - countGrabSuccess(results) : techIdx.length
+            if (need <= 0) break
+            if (!releaseGrabBeforeDeadline(name)) break
+            const wave = techIdx.slice(0, need)
+            techIdx = techIdx.slice(wave.length)
+            const before = wave.map(i => results[i])
+            const out = await runWave(wave, false)
+            tailTried += wave.length
+            if (out.wholesaleFailed) {
               // 尾部批量整体失败：不覆盖主轮结果，目标按主轮失败处理（留名单）
-              console.log(`[放号抢] ${name} 尾部轮批量调用失败：${tailBatch?.message || '未知'}（保留主轮结果）`)
+              wave.forEach((ti, k) => { results[ti] = before[k] })
+              console.log(`[放号抢] ${name} 尾部轮批量调用失败（保留主轮结果）`)
+              break
             }
-          } else {
-            tailResults = await runParallelReleaseGrab(tailTargets, name, { retry: false })
+            tailOk += wave.filter(i => results[i].success).length
+            if (out.wholesaleFailed) break
           }
-          if (tailResults) {
-            let tailOk = 0
-            techIdx.forEach((ti, k) => {
-              results[ti] = tailResults[k]
-              if (tailResults[k].success) tailOk++
-            })
-            console.log(`[放号抢] ${name} 尾部轮结果：成功 ${tailOk}，仍失败 ${tailTargets.length - tailOk}（留名单）`)
-            releaseMilestone(name, `开抢 尾部 结束 成功${tailOk} 失败${tailTargets.length - tailOk}`)
-          }
+          console.log(`[放号抢] ${name} 尾部轮结果：成功 ${tailOk}，仍失败 ${tailTried - tailOk}（留名单）`)
+          releaseMilestone(name, `开抢 尾部 结束 成功${tailOk} 失败${tailTried - tailOk}`)
         }
       }
     }
-    const ok = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => r.success)
-    const ng = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => !r.success)
+    // 抢满未尝试的替补：终局出名单，归档标 抢满未尝试，不误报失败
+    const skippedCap = []
+    for (let i = 0; i < targets.length; i++) {
+      if (results[i] == null) {
+        skippedCap.push(targets[i])
+        outcomes.set(targets[i].ucode, RESULT_SKIPPED_CAP)
+        releaseTargetStore.remove(releaseMonth, targets[i].ucode, REASON_GRAB_OUTCOME, RESULT_SKIPPED_CAP)
+      }
+    }
+    if (skippedCap.length > 0) {
+      console.log(`[放号抢] ${name} 已抢满上限 ${successCap}，${skippedCap.length} 个替补未尝试：${skippedCap.map(t => milestoneSlotLabel(t)).join('、')}`)
+    }
+    const ok = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => r && r.success)
+    const ng = targets.map((t, i) => ({ t, r: results[i] })).filter(({ r }) => r && !r.success)
     // PR #50：终局即时出名单——成功→已订成、业务终态失败（被别人抢走）→
     // 已被抢走，立刻从名单移除并写存档；技术失败只记 outcomes（失败），
     // 条目保留在名单里，窗口结束归档时才出名单（未轮到的标 未执行）。
@@ -2147,16 +2172,17 @@ async function runReleaseGrab(name) {
       const takenText = taken.map(({ t, r }) => `${formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })}\n理由：${escapeMarkdown(String(r.message || '未知'))}`).join('\n\n')
       const ngText = failedKept.map(({ t, r }) => `${formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })}\n理由：${escapeMarkdown(String(r.message || '未知'))}`).join('\n\n')
       const droppedText = reviewDropped.length ? `\n\n🗑️ 复核剔除 ${reviewDropped.length} 个（已不在最新候选池）：${reviewDropped.map(t => milestoneSlotLabel(t)).join('、')}` : ''
+      const skippedText = skippedCap.length ? `\n\n⏭️ 抢满未尝试 ${skippedCap.length} 个（替补未用上）：${skippedCap.map(t => milestoneSlotLabel(t)).join('、')}` : ''
       const dryText = dryRunDone.map(({ t }) => formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })).join('\n\n')
       const msg = dryRunDone.length
-        ? `🧪 *放号演练结果（未提交）*\n━━━━━━━━━━━━━━\n走到 Validate 通过、最后一步之前停下，未产生预订 ${dryRunDone.length} 个\n${dryText}${failedKept.length ? `\n\n❌ 演练未达 Validate ${failedKept.length} 个\n${ngText}` : ''}${droppedText}`
-        : `🎯 *放号开抢结果*\n━━━━━━━━━━━━━━\n✅ 成功 ${ok.length} 个\n${okText || '无'}${taken.length ? `\n\n⚠️ 已被抢走 ${taken.length} 个（已出名单）\n${takenText}` : ''}${failedKept.length ? `\n\n❌ 失败 ${failedKept.length} 个（技术失败，保留在名单）\n${ngText}` : ''}${droppedText}`
+        ? `🧪 *放号演练结果（未提交）*\n━━━━━━━━━━━━━━\n走到 Validate 通过、最后一步之前停下，未产生预订 ${dryRunDone.length} 个\n${dryText}${failedKept.length ? `\n\n❌ 演练未达 Validate ${failedKept.length} 个\n${ngText}` : ''}${droppedText}${skippedText}`
+        : `🎯 *放号开抢结果*\n━━━━━━━━━━━━━━\n✅ 成功 ${ok.length} 个\n${okText || '无'}${taken.length ? `\n\n⚠️ 已被抢走 ${taken.length} 个（已出名单）\n${takenText}` : ''}${failedKept.length ? `\n\n❌ 失败 ${failedKept.length} 个（技术失败，保留在名单）\n${ngText}` : ''}${droppedText}${skippedText}`
       try {
         for (const part of core.splitForTelegram(msg)) await b.sendMessage(chatId, part, { parse_mode: 'Markdown' })
       } catch (e) { console.log(`[放号抢] ${name} 结果消息发送失败:`, e.message) }
     }
-    console.log(`[放号抢] ${name} 结果：成功 ${ok.length}，被抢走 ${taken.length}，失败(留名单) ${failedKept.length}${dryRunDone.length ? `，演练未提交 ${dryRunDone.length}` : ''}`)
-    releaseMilestone(name, `开抢 结束 成功${ok.length} 被抢${taken.length} 失败${failedKept.length} ${formatDurationShort(Date.now() - grabStartedAt)}`)
+    console.log(`[放号抢] ${name} 结果：成功 ${ok.length}，被抢走 ${taken.length}，失败(留名单) ${failedKept.length}${skippedCap.length ? `，抢满未尝试 ${skippedCap.length}` : ''}${dryRunDone.length ? `，演练未提交 ${dryRunDone.length}` : ''}`)
+    releaseMilestone(name, `开抢 结束 成功${ok.length} 被抢${taken.length} 失败${failedKept.length}${skippedCap.length ? ` 抢满未尝试${skippedCap.length}` : ''} ${formatDurationShort(Date.now() - grabStartedAt)}`)
     // 开抢后静默重扫本平台（PR #55：只刷数据、不再全量推送）
     setTimeout(() => { void requestSilentRescan(name) }, 1000)
   } catch (e) {
@@ -3470,6 +3496,7 @@ const server = http.createServer(async (req, res) => {
         success: true,
         month,
         targets: releaseTargetStore.list(month),
+        successCap: releaseTargetStore.getSuccessCap(month),
         archivedCount: releaseTargetStore.getArchive(month).length,
         grabProgress: releaseTargetStore.grabProgress(month),
         pool: pool ? {
@@ -3504,6 +3531,16 @@ const server = http.createServer(async (req, res) => {
       const result = releaseTargetStore.add(month, slot)
       console.log(`[放号指定] 接口添加指定：${slot.date} ${slot.time || ''} ${slot.place || ''}${slot.court || ''}（added=${result.added}，共 ${result.count} 个）`)
       return json(res, { success: true, added: result.added, count: result.count, targets: result.targets })
+    }
+
+    // POST /api/release/targets/cap body: { count } — 成功上限（替补逻辑）：
+    // 存 data 文件 successCap（不碰服务器 yaml）；count<=0/null 清除=不限制。
+    if (req.method === 'POST' && pathname === '/api/release/targets/cap') {
+      const body = await parseBody(req).catch(() => null)
+      const month = getReleaseMonthPrefix()
+      const cap = releaseTargetStore.setSuccessCap(month, body?.count)
+      console.log(`[放号指定] 成功上限设置：${cap == null ? '不限制' : cap}（${month}）`)
+      return json(res, { success: true, month, successCap: cap })
     }
 
     // POST /api/release/targets/toggle body: { id }（id 为完整 ucode 或 slotToken；Telegram 🎯 按钮经 telegram-bot 转发）

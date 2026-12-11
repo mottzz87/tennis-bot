@@ -48,9 +48,13 @@ const RESULT_NOT_EXECUTED = '未执行'
 // 窗口前同步清理专用标签（PR #52）：与开抢的「已被抢走」区分，且不计入
 // grabProgress（grabProgress 只数开抢终局三标签，本标签天然不在其口径内）
 const RESULT_TAKEN_PRE_WINDOW = '已被预订（窗口前）'
+// 替补逻辑（2026-12-11 用户定）：名单可带替补（priority>0 排在主目标之后），
+// 开抢成功数达到上限（successCap）即停，未轮到的替补归档标 抢满未尝试，
+// 不算失败、不进尾部重试。
+const RESULT_SKIPPED_CAP = '抢满未尝试'
 
 // slot 身份字段白名单（存盘只留这些，保证同一 slot 在各路径下标识一致）
-const SLOT_FIELDS = ['platform', 'place', 'court', 'courts', 'date', 'time', 'start', 'end', 'dateDisplay', 'uid', 'ucode']
+const SLOT_FIELDS = ['platform', 'place', 'court', 'courts', 'date', 'time', 'start', 'end', 'dateDisplay', 'uid', 'ucode', 'priority']
 
 function pickSlotFields(slot) {
   const out = {}
@@ -81,9 +85,13 @@ function buildCandidatePool(slots, releaseMonth) {
   return cands.filter(d => goodDays.has(parseSlotDayKey(d)))
 }
 
-// 指定名单开抢顺序：日期 → 时间 → 场馆 → 面（用户口径，不按周末优先级）
+// 指定名单开抢顺序：priority（主目标 0/缺省 < 替补 1）→ 日期 → 时间 → 场馆 → 面
+// （替补逻辑 2026-12-11：替补必须排在全部主目标之后，不能按日期插进主目标中间）
 function sortDesignatedTargets(list) {
   return (list || []).slice().sort((a, b) => {
+    const pa = Number(a.priority) || 0
+    const pb = Number(b.priority) || 0
+    if (pa !== pb) return pa - pb
     const ka = `${a.date || ''} ${a.start || a.time || ''} ${a.place || ''} ${a.court || ''}`
     const kb = `${b.date || ''} ${b.start || b.time || ''} ${b.place || ''} ${b.court || ''}`
     return ka < kb ? -1 : ka > kb ? 1 : 0
@@ -100,6 +108,26 @@ function resolveDesignatedGrabList(designated, poolSlots) {
     else dropped.push(t)
   }
   return { kept, dropped }
+}
+
+// 替补分波（2026-12-11）：results 与 targets 一一对应，未尝试为 null。
+// 成功口径 = success 或 dryRun（演练 Validate 通过也算占一个名额，模拟封顶）。
+// 返回下一波应尝试的下标：按名单顺序取未尝试者，波大小 = 还差的成功数
+// （cap 为 null/非法 = 不限制，一波全取，兼容旧行为）；已抢满返回 []。
+// 波大小封顶保证并行/批量一波内即使全成功也不会超抢。
+function countGrabSuccess(results) {
+  return (results || []).filter(r => r && (r.success || r.dryRun)).length
+}
+function nextGrabWave(targets, results, cap) {
+  const pending = []
+  for (let i = 0; i < (targets || []).length; i++) {
+    if (!results || results[i] == null) pending.push(i)
+  }
+  const capN = Number(cap)
+  if (!Number.isInteger(capN) || capN <= 0) return pending
+  const need = capN - countGrabSuccess(results)
+  if (need <= 0) return []
+  return pending.slice(0, need)
 }
 
 // ========================
@@ -206,11 +234,12 @@ class ReleaseTargetStore {
 
   _loadTargets() {
     const data = this._read(this.targetsPath, null)
-    if (!data || typeof data !== 'object') return { month: null, targets: [], pool: null }
+    if (!data || typeof data !== 'object') return { month: null, targets: [], pool: null, successCap: null }
     return {
       month: data.month || null,
       targets: Array.isArray(data.targets) ? data.targets : [],
-      pool: data.pool && typeof data.pool === 'object' ? this._normalizePool(data.pool) : null
+      pool: data.pool && typeof data.pool === 'object' ? this._normalizePool(data.pool) : null,
+      successCap: Number.isInteger(data.successCap) && data.successCap > 0 ? data.successCap : null
     }
   }
 
@@ -244,7 +273,24 @@ class ReleaseTargetStore {
         result: RESULT_NOT_EXECUTED
       })))
     }
-    return { month, targets: [], pool: null }
+    return { month, targets: [], pool: null, successCap: null }
+  }
+
+  // 成功上限（替补逻辑）：存 release-targets.json 顶层 successCap（data 文件，
+  // 不进 git、部署不覆盖，避开服务器 yaml 种子/update.sh 恢复问题）。
+  // null = 不限制（旧行为）。跨月自动失效（_ensureMonth 重置）。
+  getSuccessCap(month) {
+    const data = this._ensureMonth(this._loadTargets(), month)
+    this._saveTargets(data)
+    return data.successCap || null
+  }
+
+  setSuccessCap(month, cap) {
+    const data = this._ensureMonth(this._loadTargets(), month)
+    const n = Number(cap)
+    data.successCap = Number.isInteger(n) && n > 0 ? n : null
+    this._saveTargets(data)
+    return data.successCap
   }
 
   // 当前放号月的指定名单（副本数组）
@@ -500,5 +546,8 @@ module.exports = {
   RESULT_FAILED,
   RESULT_REVIEW_DROPPED,
   RESULT_NOT_EXECUTED,
-  RESULT_TAKEN_PRE_WINDOW
+  RESULT_TAKEN_PRE_WINDOW,
+  RESULT_SKIPPED_CAP,
+  countGrabSuccess,
+  nextGrabWave
 }
