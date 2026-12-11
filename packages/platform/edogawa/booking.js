@@ -931,7 +931,7 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   //    （若 Next 实际已成功但结果不明，时段已被本单占住，浏览器流程会
   //    在选格阶段以「已被预约」收场，不会双订；与 bookOneBatch 的既有
   //    口径一致，最终由官网预约同步对账）。
-  const api = await doSubmit({ req, html: hop.html, platformConfig })
+  const api = await doSubmit({ req, html: hop.html, platformConfig, dryRun: !!platformConfig.RELEASE_DRY_RUN })
   // Validate/Next 两段由 submitViaApi 内部计时随返回值带出（timings）
   if (api.timings) {
     seg.validate = api.timings.validateMs
@@ -944,6 +944,10 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
       outcome: 'final',
       result: { success: true, message: `已提交预约: ${slotData.place} ${slotData.date} ${slotData.time}`, fee: null }
     }
+  }
+  if (api.kind === 'dry-run') {
+    logTiming(null)
+    return { outcome: 'final', result: { success: false, dryRun: true, message: `演练未提交: ${slotData.place} ${slotData.date} ${slotData.time}` } }
   }
   if (api.kind === 'business') {
     console.log(`[edogawa] 日常预订 API 直提被官网业务拒绝，不回退浏览器（${slotData.place} ${slotData.date} ${slotData.time}）: ${api.message}`)
@@ -1479,7 +1483,7 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
             console.log(`[放号] 抢 ✓ ${msLabel(s)} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
           } else {
             const reason = droppedMap.get(s.uid) || r.message
-            results.push({ slot: s, success: false, message: reason, fee: null })
+            results.push({ slot: s, success: false, dryRun: !!r.dryRun, message: reason, fee: null })
             console.log(`[放号] 抢 ✗ ${msLabel(s)} ${reason} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
           }
         }
@@ -1622,7 +1626,7 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
         const slot = batch[0]
         const hop = await postTimeNext({ req: curReq, timeUrl, slot })
         if (hop.ok) {
-          const api = await submitViaApi({ req: curReq, html: hop.html, platformConfig })
+          const api = await submitViaApi({ req: curReq, html: hop.html, platformConfig, dryRun: !!platformConfig.RELEASE_DRY_RUN })
           if (api.ok) {
             console.log(`[edogawa] API 全链成功（时间页跳 + 直提）: ${batchLabel}`)
             let apiFee = null
@@ -1641,6 +1645,9 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
               dropped: []
             }
           }
+          if (api.kind === 'dry-run') {
+            return { success: false, dryRun: true, message: `演练未提交: ${batchLabel}`, fee: null, booked: [], dropped: [{ slot, reason: '演练：Validate 通过，未提交' }] }
+          }
           if (api.kind === 'business') {
             // 官网业务拒绝（Next 阶段，api.message 带官网原错误）：Validate
             // 已通过、申请数据无误，被拒只能是可用性/数量类规则，浏览器链
@@ -1657,6 +1664,8 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
             }
           }
           console.log(`[edogawa] API 直提（html）未成功（${api.stage}: ${api.message}），回退浏览器路径`)
+        } else if (platformConfig.RELEASE_DRY_RUN) {
+          return { success: false, dryRun: true, message: `演练未提交（时间页跳未成功 ${hop.stage}: ${hop.message}）`, fee: null, booked: [], dropped: [{ slot, reason: hop.message }] }
         } else {
           console.log(`[edogawa] API 时间页跳未成功（${hop.stage}: ${hop.message}），回退浏览器路径`)
         }
@@ -1716,7 +1725,7 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
       // extractFee，抓不到置 null（后续官网预约同步会从预约列表对账）。
       let fee = null
       let result = null
-      const api = await submitViaApi({ req: curReq, page: curPage, platformConfig })
+      const api = await submitViaApi({ req: curReq, page: curPage, platformConfig, dryRun: !!platformConfig.RELEASE_DRY_RUN })
       if (api.ok) {
         console.log(`[edogawa] API 直提成功: ${batchLabel}`)
         if (api.completeUrl) {
@@ -1724,6 +1733,8 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
           fee = await extractFee(curPage)
         }
         result = { ok: true, url: api.completeUrl, note: 'API直提' }
+      } else if (api.kind === 'dry-run') {
+        return { success: false, dryRun: true, message: `演练未提交: ${batchLabel}`, fee: null, booked: [], dropped: selected.map(s => ({ slot: s, reason: '演练：Validate 通过，未提交' })).concat(incomplete) }
       } else if (api.kind === 'business') {
         // 官网业务拒绝（Next 阶段，api.message 带官网原错误）：与全接口链
         // 处同一规则——UI 填表提交同一申请必然同拒，不回退、不重试，

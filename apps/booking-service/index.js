@@ -399,7 +399,9 @@ async function handleBook(body) {
     if (rr.HUMAN_DELAY_MIN != null) platformConfig.HUMAN_DELAY_MIN = Number(rr.HUMAN_DELAY_MIN)
     if (rr.HUMAN_DELAY_MAX != null) platformConfig.HUMAN_DELAY_MAX = Number(rr.HUMAN_DELAY_MAX)
     if (rr.HUMAN_INPUT_EXTRA_MS != null) platformConfig.HUMAN_INPUT_EXTRA_MS = Number(rr.HUMAN_INPUT_EXTRA_MS)
-    console.log(`[booking-service] 放号窗口内 ${platformName}，操作停顿临时改为 ${platformConfig.HUMAN_DELAY_MIN}/${platformConfig.HUMAN_DELAY_MAX}ms`)
+    // 演练（DRY_RUN）：窗口内注入，adapter 走到 Validate 即停、绝不提交
+    if (rr.DRY_RUN === true) platformConfig.RELEASE_DRY_RUN = true
+    console.log(`[booking-service] 放号窗口内 ${platformName}，操作停顿临时改为 ${platformConfig.HUMAN_DELAY_MIN}/${platformConfig.HUMAN_DELAY_MAX}ms${platformConfig.RELEASE_DRY_RUN ? '（演练 DRY_RUN，未提交）' : ''}`)
   }
 
   activeCount += 1
@@ -495,7 +497,8 @@ async function handleBookBatch(body) {
       if (rr.HUMAN_DELAY_MIN != null) platformConfig.HUMAN_DELAY_MIN = Number(rr.HUMAN_DELAY_MIN)
       if (rr.HUMAN_DELAY_MAX != null) platformConfig.HUMAN_DELAY_MAX = Number(rr.HUMAN_DELAY_MAX)
       if (rr.HUMAN_INPUT_EXTRA_MS != null) platformConfig.HUMAN_INPUT_EXTRA_MS = Number(rr.HUMAN_INPUT_EXTRA_MS)
-      console.log(`[booking-service] 放号窗口内 ${platformName}，操作停顿临时改为 ${platformConfig.HUMAN_DELAY_MIN}/${platformConfig.HUMAN_DELAY_MAX}ms`)
+      if (rr.DRY_RUN === true) platformConfig.RELEASE_DRY_RUN = true
+      console.log(`[booking-service] 放号窗口内 ${platformName}，操作停顿临时改为 ${platformConfig.HUMAN_DELAY_MIN}/${platformConfig.HUMAN_DELAY_MAX}ms${platformConfig.RELEASE_DRY_RUN ? '（演练 DRY_RUN，未提交）' : ''}`)
     }
 
     batchRunning = true
@@ -505,6 +508,7 @@ async function handleBookBatch(body) {
     // 成功落本地记录并把结果回给挂起的单条请求，同时把 uid/结果带回
     // 循环（同 uid 的待抢目标轮到时跳过记成功）；插入成败不影响批次。
     const serveInsert = async (bookWithSession) => {
+      if (platformConfig.RELEASE_DRY_RUN) return null // 演练期间插入单条不真订，留队待批次后日常路径
       const entry = insertQueue.shift()
       if (!entry) return null
       const label = insertLabel(entry.slot, platformConfig)

@@ -1617,6 +1617,14 @@ function fmtPoolAsOf(poolRec) {
   return t ? `截至 ${f(t)} 的扫描` : ''
 }
 
+// 按钮短时段：「08:00-10:00」→「8-10」，带分钟保留「17:30-19:30」
+function shortTimeRange(time) {
+  const m = String(time || '').match(/^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/)
+  if (!m) return String(time || '')
+  const f = (h, mi) => mi === '00' ? String(Number(h)) : `${Number(h)}:${mi}`
+  return `${f(m[1], m[2])}-${f(m[3], m[4])}`
+}
+
 // 候选池 Telegram 推送：头消息（规则+计数）→ 按日分组的 🎯 切换按钮 → 汇总（已指定 N 个 + 清空按钮）
 async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
   const b = getBotForPlatform(name)
@@ -1625,18 +1633,22 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
   const pickedUcodes = new Set((picked || []).map(d => d.ucode))
   const designated = releaseTargetStore.list(releaseMonth)
   const designatedUcodes = new Set(designated.map(d => d.ucode))
-  const weCount = pool.filter(d => isWeekendOrHoliday(d)).length
+  // 展示瘦身（2026-12-11 用户反馈刷屏）：池子口径不变（复核/指定仍按全池），
+  // 展示只留周末/祝日全天 + 平日 17:00 后——平日白天档占池子近七成，
+  // 全推出来按钮截断、信息看不全。已指定的平日白天条目仍在汇总里如实标注。
+  const displayPool = pool.filter(d => isWeekendOrHoliday(d) || String(d.start || d.time || '') >= '17:00')
+  const weCount = displayPool.filter(d => isWeekendOrHoliday(d)).length
   const asOf = fmtPoolAsOf(releaseTargetStore.getPool(releaseMonth))
   try {
     await b.sendMessage(
       chatId,
-      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位（周末/祝日 ${weCount} 个，平日 19 点档 ${pool.length - weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n⭐ = 按自动规则会选的（仅供参考）。当前已指定 ${designated.length} 个。`,
+      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位，下面只展示周末/祝日 + 平日 17 点后共 ${displayPool.length} 个（周末/祝日 ${weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n⭐ = 按自动规则会选的（仅供参考）。当前已指定 ${designated.length} 个。`,
       { parse_mode: 'Markdown' }
     )
   } catch (e) { console.log(`[放号指定] ${name} 池子头消息发送失败:`, e.message) }
   // 按日分组：一天一条消息，按钮 2 个一行；已指定带 ✓，自动挑选参考带 ⭐
   const byDay = new Map()
-  for (const d of pool) {
+  for (const d of displayPool) {
     const dk = parseSlotDayKey(d) || d.date
     if (!byDay.has(dk)) byDay.set(dk, [])
     byDay.get(dk).push(d)
@@ -1650,7 +1662,7 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
     const rows = []
     for (let i = 0; i < daySlots.length; i += 2) {
       rows.push(daySlots.slice(i, i + 2).map(d => ({
-        text: `${designatedUcodes.has(d.ucode) ? '🎯✓' : '🎯'} ${formatPlaceCourt(d.place, d.court)} ${d.time || ''}${pickedUcodes.has(d.ucode) ? ' ⭐' : ''}`,
+        text: `${designatedUcodes.has(d.ucode) ? '🎯✓' : '🎯'} ${formatPlaceCourt(d.place, d.court).replace('テニス', '')} ${shortTimeRange(d.time)}${pickedUcodes.has(d.ucode) ? ' ⭐' : ''}`,
         callback_data: `rtg_${slotToken(d.ucode)}`
       })))
     }
@@ -1999,7 +2011,7 @@ async function runReleaseGrab(name) {
       const techIdx = []
       for (let i = 0; i < targets.length; i++) {
         const r = results[i]
-        if (!r.success && !isGrabTakenFailure(r)) techIdx.push(i)
+        if (!r.success && !r.dryRun && !isGrabTakenFailure(r)) techIdx.push(i)
       }
       if (techIdx.length > 0) {
         const sessionHits = techIdx.filter(i => isGrabSessionFailure(results[i]))
@@ -2061,12 +2073,18 @@ async function runReleaseGrab(name) {
     // 条目保留在名单里，窗口结束归档时才出名单（未轮到的标 未执行）。
     const taken = []
     const failedKept = []
+    const dryRunDone = []
     for (const { t } of ok) {
       outcomes.set(t.ucode, RESULT_BOOKED)
       releaseTargetStore.remove(releaseMonth, t.ucode, REASON_GRAB_OUTCOME, RESULT_BOOKED)
     }
     for (const { t, r } of ng) {
-      if (isGrabTakenFailure(r)) {
+      if (r.dryRun) {
+        // 演练（DRY_RUN）：Validate 通过未提交，终局出名单，归档标演练未提交
+        outcomes.set(t.ucode, '演练未提交')
+        releaseTargetStore.remove(releaseMonth, t.ucode, REASON_GRAB_OUTCOME, '演练未提交')
+        dryRunDone.push({ t, r })
+      } else if (isGrabTakenFailure(r)) {
         outcomes.set(t.ucode, RESULT_TAKEN)
         releaseTargetStore.remove(releaseMonth, t.ucode, REASON_GRAB_OUTCOME, RESULT_TAKEN)
         taken.push({ t, r })
@@ -2090,12 +2108,15 @@ async function runReleaseGrab(name) {
       const takenText = taken.map(({ t, r }) => `${formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })}\n理由：${escapeMarkdown(String(r.message || '未知'))}`).join('\n\n')
       const ngText = failedKept.map(({ t, r }) => `${formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })}\n理由：${escapeMarkdown(String(r.message || '未知'))}`).join('\n\n')
       const droppedText = reviewDropped.length ? `\n\n🗑️ 复核剔除 ${reviewDropped.length} 个（已不在最新候选池）：${reviewDropped.map(t => milestoneSlotLabel(t)).join('、')}` : ''
-      const msg = `🎯 *放号开抢结果*\n━━━━━━━━━━━━━━\n✅ 成功 ${ok.length} 个\n${okText || '无'}${taken.length ? `\n\n⚠️ 已被抢走 ${taken.length} 个（已出名单）\n${takenText}` : ''}${failedKept.length ? `\n\n❌ 失败 ${failedKept.length} 个（技术失败，保留在名单）\n${ngText}` : ''}${droppedText}`
+      const dryText = dryRunDone.map(({ t }) => formatSlotText(t, getPlatformConfig(t.place), { style: 'detail' })).join('\n\n')
+      const msg = dryRunDone.length
+        ? `🧪 *放号演练结果（未提交）*\n━━━━━━━━━━━━━━\n走到 Validate 通过、最后一步之前停下，未产生预订 ${dryRunDone.length} 个\n${dryText}${failedKept.length ? `\n\n❌ 演练未达 Validate ${failedKept.length} 个\n${ngText}` : ''}${droppedText}`
+        : `🎯 *放号开抢结果*\n━━━━━━━━━━━━━━\n✅ 成功 ${ok.length} 个\n${okText || '无'}${taken.length ? `\n\n⚠️ 已被抢走 ${taken.length} 个（已出名单）\n${takenText}` : ''}${failedKept.length ? `\n\n❌ 失败 ${failedKept.length} 个（技术失败，保留在名单）\n${ngText}` : ''}${droppedText}`
       try {
         for (const part of core.splitForTelegram(msg)) await b.sendMessage(chatId, part, { parse_mode: 'Markdown' })
       } catch (e) { console.log(`[放号抢] ${name} 结果消息发送失败:`, e.message) }
     }
-    console.log(`[放号抢] ${name} 结果：成功 ${ok.length}，被抢走 ${taken.length}，失败(留名单) ${failedKept.length}`)
+    console.log(`[放号抢] ${name} 结果：成功 ${ok.length}，被抢走 ${taken.length}，失败(留名单) ${failedKept.length}${dryRunDone.length ? `，演练未提交 ${dryRunDone.length}` : ''}`)
     releaseMilestone(name, `开抢 结束 成功${ok.length} 被抢${taken.length} 失败${failedKept.length} ${formatDurationShort(Date.now() - grabStartedAt)}`)
     // 开抢后静默重扫本平台（PR #55：只刷数据、不再全量推送）
     setTimeout(() => { void requestSilentRescan(name) }, 1000)
