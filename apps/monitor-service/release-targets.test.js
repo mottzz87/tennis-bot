@@ -51,6 +51,25 @@ test('nextGrabWave: dryRun 占名额（演练模拟封顶）', () => {
   assert.deepStrictEqual(nextGrabWave([1, 2, 3], results, 2), [])
 })
 
+test('nextGrabWave: 演练业务失败不占名额，顺位补替补', () => {
+  // 主目标4 cap4：第2个无场地业务失败(dryRun=false,kind=business)
+  const targets = [1, 2, 3, 4, 5, 6]
+  const results = [
+    { success: false, dryRun: true },
+    { success: false, dryRun: false, kind: 'business', message: '未找到匹配的空闲时段' },
+    { success: false, dryRun: true },
+    { success: false, dryRun: true },
+    null, null
+  ]
+  assert.strictEqual(countGrabSuccess(results), 3)
+  assert.deepStrictEqual(nextGrabWave(targets, results, 4), [4])
+  results[4] = { success: false, dryRun: false, kind: 'business' }
+  assert.deepStrictEqual(nextGrabWave(targets, results, 4), [5])
+  results[5] = { success: false, dryRun: true }
+  assert.strictEqual(countGrabSuccess(results), 4)
+  assert.deepStrictEqual(nextGrabWave(targets, results, 4), [])
+})
+
 test('store: successCap 落盘、priority 保留、跨月失效、抢满未尝试归档', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-'))
   const store = new ReleaseTargetStore({ dir })

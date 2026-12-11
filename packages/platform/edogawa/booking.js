@@ -955,6 +955,9 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
     return { outcome: 'final', result: { success: false, message: `官网业务拒绝: ${api.message}` } }
   }
   logTiming(api.stage === 'validate' ? '验证' : '提交')
+  if (platformConfig.RELEASE_DRY_RUN) {
+    return { outcome: 'final', result: { success: false, dryRun: false, kind: 'technical', message: `演练失败（API 直提未成功 ${api.stage}: ${api.message}）` } }
+  }
   return { outcome: 'technical', reason: `API 直提未成功（${api.stage}: ${api.message}）` }
 }
 
@@ -1483,7 +1486,7 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
             console.log(`[放号] 抢 ✓ ${msLabel(s)} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
           } else {
             const reason = droppedMap.get(s.uid) || r.message
-            results.push({ slot: s, success: false, dryRun: !!r.dryRun, message: reason, fee: null })
+            results.push({ slot: s, success: false, dryRun: !!r.dryRun, kind: r.kind || null, message: reason, fee: null })
             console.log(`[放号] 抢 ✗ ${msLabel(s)} ${reason} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
           }
         }
@@ -1663,9 +1666,17 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
               dropped: [{ slot, reason: api.message }]
             }
           }
+          if (platformConfig.RELEASE_DRY_RUN) {
+            return { success: false, dryRun: false, kind: 'technical', message: `演练失败（API 直提未成功 ${api.stage}: ${api.message}）`, fee: null, booked: [], dropped: [{ slot, reason: api.message }] }
+          }
           console.log(`[edogawa] API 直提（html）未成功（${api.stage}: ${api.message}），回退浏览器路径`)
         } else if (platformConfig.RELEASE_DRY_RUN) {
-          return { success: false, dryRun: true, message: `演练未提交（时间页跳未成功 ${hop.stage}: ${hop.message}）`, fee: null, booked: [], dropped: [{ slot, reason: hop.message }] }
+          // 演练下时间页跳失败 ≠ Validate 通过：不标 dryRun、不占成功名额，
+          // 业务类（选不到格=已被抢 / SelectTime Next 被拒=未开放等）标
+          // kind=business 触发替补顺位；技术类留尾部重试口径。绝不回退
+          // 浏览器提交（演练硬约束）。
+          const hopKind = (hop.stage === 'select' || hop.stage === 'next') ? 'business' : 'technical'
+          return { success: false, dryRun: false, kind: hopKind, message: `演练失败（时间页跳未成功 ${hop.stage}: ${hop.message}）`, fee: null, booked: [], dropped: [{ slot, reason: hop.message }] }
         } else {
           console.log(`[edogawa] API 时间页跳未成功（${hop.stage}: ${hop.message}），回退浏览器路径`)
         }
@@ -1748,6 +1759,10 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
           booked: [],
           dropped: selected.map(s => ({ slot: s, reason: api.message })).concat(incomplete)
         }
+      } else if (platformConfig.RELEASE_DRY_RUN) {
+        // 演练硬约束：Validate 未通过/技术失败也绝不回退 UI 真提交；
+        // 不标 dryRun、不占名额，按技术失败处理。
+        return { success: false, dryRun: false, kind: 'technical', message: `演练失败（API 直提未成功 ${api.stage}: ${api.message}）`, fee: null, booked: [], dropped: selected.map(s => ({ slot: s, reason: api.message })).concat(incomplete) }
       } else {
         console.log(`[edogawa] API 直提未成功（${api.stage}: ${api.message}），回退 UI 路径`)
         await fillApplyDetail(curPage, platformConfig)

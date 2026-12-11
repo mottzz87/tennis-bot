@@ -111,7 +111,9 @@ function resolveDesignatedGrabList(designated, poolSlots) {
 }
 
 // 替补分波（2026-12-11）：results 与 targets 一一对应，未尝试为 null。
-// 成功口径 = success 或 dryRun（演练 Validate 通过也算占一个名额，模拟封顶）。
+// 成功口径 = success 或 dryRun（仅 Validate 通过后主动停下的演练单，booking
+// 侧保证 dryRun=true 只出现在该路径；业务/技术失败 dryRun=false 不占名额，
+// 触发替补顺位）。
 // 返回下一波应尝试的下标：按名单顺序取未尝试者，波大小 = 还差的成功数
 // （cap 为 null/非法 = 不限制，一波全取，兼容旧行为）；已抢满返回 []。
 // 波大小封顶保证并行/批量一波内即使全成功也不会超抢。
