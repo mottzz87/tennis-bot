@@ -58,6 +58,12 @@ function filterSlotsByRules(data, rules) {
   const COURT_NUM_FILTER = rules.COURT_NUM_FILTER || []
   const PLACE_FILTER = rules.PLACE_FILTER || []
   const COURT_GROUP_FILTER = rules.COURT_GROUP_FILTER || []
+  // 场地晚场排除（用户 2026-12-11：江户川=スポーツランド 17 点后不要）：
+  // PLACE_EXCLUDE_AFTER: ["スポーツランド@17:00"] = 该场地开始时间 >= 17:00 全剔除（不限星期）
+  const PLACE_EXCLUDE_AFTER = (rules.PLACE_EXCLUDE_AFTER || []).map(s => {
+    const [place, after] = String(s).split('@')
+    return { place: (place || '').trim(), after: (after || '').trim() }
+  }).filter(x => x.place && x.after)
 
   return data.filter(d => {
     const weekday = resolveWeekday(d)
@@ -87,6 +93,10 @@ function filterSlotsByRules(data, rules) {
       if (!hit) return false
     }
 
+    for (const ex of PLACE_EXCLUDE_AFTER) {
+      if (String(d.place || '').includes(ex.place) && String(d.start || d.time || '') >= ex.after) return false
+    }
+
     // 场地组过滤（如 AUTO_COURT_GROUP: ["硬地"]，只自动抢硬地）
     if (COURT_GROUP_FILTER.length > 0 && !COURT_GROUP_FILTER.includes(d.group)) {
       return false
@@ -100,7 +110,8 @@ function filterSlotsByConfig(data, config) {
   return filterSlotsByRules(data, {
     TIME_FILTER: config.TIME_FILTER,
     WEEKDAY_FILTER: config.WEEKDAY_FILTER,
-    COURT_NUM_FILTER: config.COURT_NUM_FILTER
+    COURT_NUM_FILTER: config.COURT_NUM_FILTER,
+    PLACE_EXCLUDE_AFTER: config.PLACE_EXCLUDE_AFTER
   })
 }
 
