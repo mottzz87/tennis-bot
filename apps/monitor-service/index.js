@@ -1617,6 +1617,15 @@ function fmtPoolAsOf(poolRec) {
   return t ? `截至 ${f(t)} 的扫描` : ''
 }
 
+// 池子按钮标签：「谷河内 · Ｂ面 · 19-21」，已指定加 ✓ 前缀，无图标
+function poolButtonLabel(d, designated) {
+  const venue = placeShort(d.place)
+  let court = String(d.court || '').replace('テニス', '')
+  if (court.startsWith(venue)) court = court.slice(venue.length)
+  const parts = [venue, court, shortTimeRange(d.time)].filter(Boolean)
+  return `${designated ? '✓ ' : ''}${parts.join(' · ')}`
+}
+
 // 按钮短时段：「08:00-10:00」→「8-10」，带分钟保留「17:30-19:30」
 function shortTimeRange(time) {
   const m = String(time || '').match(/^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/)
@@ -1642,7 +1651,7 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
   try {
     await b.sendMessage(
       chatId,
-      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位，下面只展示周末/祝日 + 平日 19 点起共 ${displayPool.length} 个（周末/祝日 ${weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n当前已指定 ${designated.length} 个。`,
+      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位，下面只展示周末/祝日 + 平日 19 点起共 ${displayPool.length} 个（周末/祝日 ${weCount} 个）。\n点下面各日的按钮标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n当前已指定 ${designated.length} 个。`,
       { parse_mode: 'Markdown' }
     )
   } catch (e) { console.log(`[放号指定] ${name} 池子头消息发送失败:`, e.message) }
@@ -1662,7 +1671,7 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
     const rows = []
     for (let i = 0; i < daySlots.length; i += 2) {
       rows.push(daySlots.slice(i, i + 2).map(d => ({
-        text: `${designatedUcodes.has(d.ucode) ? '🎯✓' : '🎯'} ${formatPlaceCourt(d.place, d.court).replace('テニス', '')} ${shortTimeRange(d.time)}`,
+        text: poolButtonLabel(d, designatedUcodes.has(d.ucode)),
         callback_data: `rtg_${slotToken(d.ucode)}`
       })))
     }
