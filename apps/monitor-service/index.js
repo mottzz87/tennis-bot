@@ -1646,6 +1646,8 @@ function poolButtonLabel(d, designated) {
   const venue = placeShort(d.place)
   let court = String(d.court || '').replace('テニス', '')
   if (court.startsWith(venue)) court = court.slice(venue.length)
+  // スポーツランド短名是「江户川」，官网面名带ランド前缀（ランドＢ面）→ 只留面
+  if (court.startsWith('ランド')) court = court.slice('ランド'.length)
   const parts = [venue, court, shortTimeRange(d.time)].filter(Boolean)
   return `${designated ? '✓ ' : ''}${parts.join(' · ')}`
 }
