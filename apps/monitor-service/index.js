@@ -1642,7 +1642,7 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
   try {
     await b.sendMessage(
       chatId,
-      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位，下面只展示周末/祝日 + 平日 19 点起共 ${displayPool.length} 个（周末/祝日 ${weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n⭐ = 按自动规则会选的（仅供参考）。当前已指定 ${designated.length} 个。`,
+      `🎯 *放号指定抢单（${releaseMonth}）*\n━━━━━━━━━━━━━━\n候选池${asOf ? `（${asOf}）` : ''}共 ${pool.length} 个空位，下面只展示周末/祝日 + 平日 19 点起共 ${displayPool.length} 个（周末/祝日 ${weCount} 个）。\n点下面各日的 🎯 标记要抢的场次：*12:00 只抢已指定的，一个都不指定就不抢*。\n当前已指定 ${designated.length} 个。`,
       { parse_mode: 'Markdown' }
     )
   } catch (e) { console.log(`[放号指定] ${name} 池子头消息发送失败:`, e.message) }
@@ -1662,7 +1662,7 @@ async function pushReleasePoolMessages(name, releaseMonth, pool, picked) {
     const rows = []
     for (let i = 0; i < daySlots.length; i += 2) {
       rows.push(daySlots.slice(i, i + 2).map(d => ({
-        text: `${designatedUcodes.has(d.ucode) ? '🎯✓' : '🎯'} ${formatPlaceCourt(d.place, d.court).replace('テニス', '')} ${shortTimeRange(d.time)}${pickedUcodes.has(d.ucode) ? ' ⭐' : ''}`,
+        text: `${designatedUcodes.has(d.ucode) ? '🎯✓' : '🎯'} ${formatPlaceCourt(d.place, d.court).replace('テニス', '')} ${shortTimeRange(d.time)}`,
         callback_data: `rtg_${slotToken(d.ucode)}`
       })))
     }
