@@ -1480,12 +1480,12 @@ function getReleaseOpenAtMin(rr) {
   return parsed ? parsed[0] * 60 + parsed[1] : null
 }
 
-// 开抢时刻（分钟）：OPEN_AT 前 1 分钟（11:59，30 秒轮询粒度下约提前
-// 30–60 秒启动并行抢，导航/登录先跑起来，未开放拒绝由 booking 侧
-// API 原地重试到开放）。OPEN_AT 未配置返回 null。
-function getReleaseGrabMin(openMin) {
+// 开抢时刻（分钟）：有预热会话时 OPEN_AT 前 1 分钟（11:59，30 秒轮询粒度下
+// 约提前 30–60 秒；未开放拒绝由 booking 侧 E-203 原地重试兜住）；
+// 无预热会话时 OPEN_AT 准点。OPEN_AT 未配置返回 null。
+function getReleaseGrabMin(openMin, hasPrepared) {
   if (openMin == null) return null
-  return openMin - 1
+  return hasPrepared ? openMin - 1 : openMin
 }
 
 // 放号日（任一平台 RELEASE_REMINDER 的 DAY；仅 edogawa 配置了它）
@@ -1879,13 +1879,45 @@ async function runParallelReleaseGrab(targets, name, { retry = true } = {}) {
 }
 
 
-// 尝试一波目标（替补分波共用）：一律走 3 并行 bookSlot（游客导航、
-// 提交前才登录）。2026-12-12 复盘：预热单会话顺序抢主波 6 目标用了
-// 4m15s 只认到 1 个，替补并行波反而跑得动——主波改并行，预热/批量
-// 链停用（booking-service 端点保留，monitor 不再调用）。
-// 返回 { results, viaBatch:false, wholesaleFailed:false }，形状不变。
-async function attemptGrabTargets(subset, name, { retry = true } = {}) {
-  return { results: await runParallelReleaseGrab(subset, name, { retry }), viaBatch: false, wholesaleFailed: false }
+// 尝试一波目标（替补分波共用）：有预热会话走单会话批量链（顺序抢，
+// 纯 API 无浏览器回退），否则常规并行。返回 { results, viaBatch,
+// wholesaleFailed }，results 与 subset 一一对应。
+// 批量整体失败（网络/超时）标 wholesaleFailed：调用方不再继续下一波/尾部，
+// 沿用「不重跑防重复下单」stance。预热会话不存在时回退并行（与旧行为一致）。
+async function attemptGrabTargets(subset, name, { hasPrepared = false, retry = true } = {}) {
+  if (!hasPrepared) {
+    return { results: await runParallelReleaseGrab(subset, name, { retry }), viaBatch: false, wholesaleFailed: false }
+  }
+  const batchRes = await callBookingServiceBatch(subset, name).catch(e => ({ success: false, message: e.message }))
+  if (batchRes && batchRes.noParkedSession) {
+    console.log(`[放号抢] ${name} 预热会话不存在，回退到常规并行抢场`)
+    return { results: await runParallelReleaseGrab(subset, name, { retry }), viaBatch: false, wholesaleFailed: false }
+  }
+  if (batchRes && Array.isArray(batchRes.results)) {
+    const byUid = new Map()
+    for (const r of batchRes.results) {
+      const slot = r.slot || {}
+      if (slot.uid) byUid.set(slot.uid, r)
+      if (slot.ucode) byUid.set(slot.ucode, r)
+    }
+    const results = subset.map(t => byUid.get(t.uid) || byUid.get(t.ucode) || { success: false, message: '批量结果中未找到该目标' })
+    for (let i = 0; i < subset.length; i++) {
+      if (results[i].success) {
+        autoBookedUIDs.add(subset[i].uid)
+        const dk = parseSlotDayKey(subset[i])
+        if (dk) autoBookedDayKeys.add(dk)
+        cleanupAfterBooked(subset[i])
+      }
+    }
+    saveAutoBooked()
+    return { results, viaBatch: true, wholesaleFailed: false }
+  }
+  console.log(`[放号抢] ${name} 批量调用失败：${batchRes?.message || '未知'}（不再并行重跑）`)
+  return {
+    results: subset.map(() => ({ success: false, message: batchRes?.message || '批量调用失败' })),
+    viaBatch: false,
+    wholesaleFailed: true
+  }
 }
 
 // 开抢失败分类（PR #50，仅决定名单去留，不影响抢单本身）：
@@ -2017,7 +2049,9 @@ async function runReleaseGrab(name) {
       ? rrCap
       : releaseTargetStore.getSuccessCap(releaseMonth)
     console.log(`[放号抢] ${name} 开抢 ${targets.length} 个目标${successCap ? `（成功上限 ${successCap}，含替补）` : ''}`)
-    console.log(`[放号抢] ${name} 使用 3 并行抢场`)
+    const prep = releasePrepared.get(name)
+    const hasPrepared = prep && prep.dayKey === dayKey && prep.count > 0
+    if (hasPrepared) console.log(`[放号抢] ${name} 使用预热单会话顺序抢`)
     grabStartedAt = Date.now()
     releaseMilestone(name, `开抢 开始 目标${targets.length}${successCap ? ` 上限${successCap}` : ''}`)
     const results = new Array(targets.length).fill(null)
@@ -2025,7 +2059,7 @@ async function runReleaseGrab(name) {
     let batchWholesaleFailed = false
     const runWave = async (indices, retry) => {
       const subset = indices.map(i => targets[i])
-      const out = await attemptGrabTargets(subset, name, { retry })
+      const out = await attemptGrabTargets(subset, name, { hasPrepared, retry })
       indices.forEach((ti, k) => { results[ti] = out.results[k] })
       if (out.viaBatch) mainViaBatch = true
       if (out.wholesaleFailed) batchWholesaleFailed = true
@@ -2162,8 +2196,9 @@ async function runReleaseGrab(name) {
   }
 }
 
-// 放号窗口预热（2026-12-12 起停用：主波改 3 并行，checkReleaseFlow
-// 不再触发；函数保留备查，勿重新接线除非重新评估单会话顺序抢）。
+// 放号窗口预热触发：11:45，调一次 /api/book/prepare，单会话先登录并常驻首个目标的时间选择页
+// （放号窗口专用；单点登录限制，同一账号只留一个会话）。
+// 预热失败只记日志，开抢时无预热会话则走常规并行路径（12:00 准点）。
 async function prepareReleaseTargets(name) {
   const st = runtime[name]
   const platformConfig = config.getPlatform(name)
@@ -2233,14 +2268,18 @@ function checkReleaseFlow() {
     }
     if (platformConfig.RELEASE_AUTO_GRAB === false) continue
     const scanMin = getReleaseScanAtMin(rr)
-    // 提前开抢：OPEN_AT 前 1 分钟（11:59）启动 3 并行抢，导航/登录先
-    // 跑，未开放拒绝由 booking 侧原地重试到开放。预热已停用
-    // （2026-12-12 复盘：单会话顺序抢太慢），不再触发 prepare。
-    const grabMin = getReleaseGrabMin(openMin)
+    const prep = releasePrepared.get(name)
+    const hasPrepared = prep && prep.dayKey === dayKey && prep.count > 0
+    // 提前开抢：有预热会话时 OPEN_AT 前 1 分钟（11:59，30 秒轮询粒度下约提前 30–60 秒）
+    // 起抢，未开放由 booking 侧 E-203 原地重试兜住；无预热会话时 OPEN_AT 准点开抢。
+    const grabMin = getReleaseGrabMin(openMin, hasPrepared)
     if (grabMin != null && curMin >= grabMin) {
       if (releaseGrabbedDay.get(name) !== dayKey && !runtime[name]?.releaseGrabbing) {
         runReleaseGrab(name).catch(e => console.log(`[放号抢] ${name} 开抢失败:`, e.message))
       }
+    } else if (openMin != null && curMin >= 11 * 60 + 45 && curMin < openMin - 1 && (!prep || prep.dayKey !== dayKey) && !runtime[name]?.releasePreparing) {
+      // 11:45 预热：单会话先登录+常驻首个目标的时间选择页（放号窗口专用，每天一次）
+      prepareReleaseTargets(name).catch(e => console.log(`[放号预热] ${name} 预热失败:`, e.message))
     } else if (curMin >= scanMin && releaseScannedDay.get(name) !== dayKey) {
       runReleaseTargetScan(name).catch(e => console.log(`[放号抢] ${name} 定向扫描失败:`, e.message))
     } else if (releaseScannedDay.get(name) === dayKey && curMin >= scanMin && curMin < RELEASE_WEEKEND_SCAN_START_MIN && releaseFullScanDay.get(name) !== dayKey) {

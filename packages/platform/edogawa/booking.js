@@ -1356,8 +1356,8 @@ async function prepareHttpSession(adapter, platformConfig, firstSlot, pauseRange
 
 /**
  * 预热准备：纯 HTTP 登录，返回常驻会话（不打开浏览器，2026-12-12 起
- * HTTP 登录失败直接报失败，不再回退浏览器登录）。monitor 已不再触发
- * 预热（主波改并行 bookSlot），本入口保留作手动批量用。
+ * HTTP 登录失败直接报失败，不再回退浏览器登录）。monitor 11:45
+ * 触发预热，主波走单会话顺序抢。
  */
 async function prepareSession(adapter, platformConfig, firstSlot) {
   const baseUrl = adapter._baseUrl
