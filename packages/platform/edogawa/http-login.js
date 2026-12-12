@@ -4,8 +4,8 @@
  * 背景：放号链在 2026-12-02 已全线接口化（扫描、时间页跳、详情页直提），
  * 只剩预热登录还靠 Playwright（loginFirst：Home → 点ログイン → 填表）。
  * 登录本身其实是站点 Vue 应用的一次 axios POST，本模块把它纯 HTTP 化：
- * 预热优先用 HTTP 建立登录会话（cookie jar + 与 createReq 同形状的 req），
- * 失败时由 prepareSession 回退既有浏览器 loginFirst，行为与现状一致。
+ * 预热用 HTTP 建立登录会话（cookie jar + 与 createReq 同形状的 req）；
+ * 2026-12-12 起浏览器回退已取消，HTTP 登录失败直接报失败。
  * 日常 bookSlot、匿名扫描、官网同步（reservations.js）不经过这里。
  *
  * 登录机制（2026-12-02 osg22 只读探针 + 1 次真实登录实测确认）：
@@ -77,15 +77,34 @@ class CookieJar {
  * 调用方（未登录访问受限页会 302 到 Login，postTimeNext 靠状态/正文
  * 双判据识别），不自动跟随。
  */
-function createHttpClient(baseUrl, fetchImpl) {
+function createHttpClient(baseUrl, fetchImpl, clientOpts = {}) {
   const base = String(baseUrl || '').replace(/\/+$/, '')
   const jar = new CookieJar()
   const doFetch = fetchImpl || ((...args) => fetch(...args))
+  // 请求超时（2026-12-12 复盘）：此前 fetch 无超时，放号负载下单请求能挂
+  // 30s+（Playwright context.request 的默认超时）烧掉整个目标。默认 30s
+  // 兜底，抢场场景由调用方传 10s。超时错误文案带 timeout，供上层分类。
+  const defaultTimeoutMs = Number(clientOpts.timeoutMs) > 0 ? Number(clientOpts.timeoutMs) : 30000
   async function raw(path, opts = {}) {
     const headers = { 'User-Agent': USER_AGENT, ...(opts.headers || {}) }
     const cookie = jar.header()
     if (cookie) headers.Cookie = cookie
-    const res = await doFetch(base + path, { ...opts, headers, redirect: 'manual' })
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : defaultTimeoutMs
+    const { timeoutMs: _ignored, ...fetchOpts } = opts
+    let res
+    try {
+      res = await doFetch(base + path, {
+        ...fetchOpts,
+        headers,
+        redirect: 'manual',
+        signal: fetchOpts.signal || AbortSignal.timeout(timeoutMs)
+      })
+    } catch (e) {
+      if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+        throw new Error(`请求超时 timeout（${timeoutMs}ms）: ${path}`)
+      }
+      throw e
+    }
     jar.extract(res)
     return res
   }
@@ -255,7 +274,7 @@ async function loginViaHttp(baseUrl, creds, fetchImpl) {
   const { userId, password } = creds || {}
   if (!baseUrl) return { ok: false, stage: 'harvest', kind: 'technical', message: 'EDOGAWA_BASE_URL 未配置' }
   if (!userId || !password) return { ok: false, stage: 'harvest', kind: 'technical', message: 'EDOGAWA_USER_ID / EDOGAWA_PASSWORD 未配置' }
-  const client = createHttpClient(baseUrl, fetchImpl)
+  const client = createHttpClient(baseUrl, fetchImpl, { timeoutMs: 10000 })
   const first = await performLogin(client, userId, password)
   if (!first.ok) return first
   console.log('[edogawa] HTTP 登录成功（纯接口会话已建立，Home 已确认 ログアウト）')

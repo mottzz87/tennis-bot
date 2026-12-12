@@ -33,14 +33,15 @@
  * 设计：
  * - 字段一律从详情页 HTML 运行时收割（全部命名 input/select/textarea，按
  *   浏览器表单提交语义取值），不写死除已知结构外的字段名；站点改版导致
- *   收割不全时返回 ok:false，由调用方回退 UI 路径，不硬闯。
+ *   收割不全时返回 ok:false，由调用方按技术失败处理，不硬闯。
  * - 可变字段按 UI 路径（fillApplyDetail）同样的语义覆盖：利用人数 =
  *   BOOK_PEOPLE（默认 6）、催し物名 = BOOK_EVENT_NAME（默认 テニス練習）、
  *   用途按 BOOK_PURPOSE（默认 テニス（硬・軟式））在该枠 Purposes 清单里
  *   查到 code 后写入 Items[i].Reservation.SelectedPurposes、
  *   同意条款 checkbox 置为已勾选。
- * - 本模块只被放号路径（booking.js 的 bookOneBatch）调用；日常 bookSlot
- *   的 UI 路径与匿名扫描完全不经过这里。
+ * - 本模块被 booking.js 的 bookSlotViaApi / bookOneBatch 调用；
+ *   匿名扫描不经过这里。2026-12-12 起无浏览器/UI 回退，失败分类
+ *   （business/technical）供调用方决定出名单还是留尾部重试。
  *
  * 2026-12-02 追加「时间页 → 详情页」一跳的接口化（postTimeNext）与两处实测修正：
  * - 时间页（AvailabilityCheckApplySelectTime）是 Vue 应用，「次へ進む」不是
@@ -635,8 +636,7 @@ function selectModelCells(model, slotData, entryNames) {
  * （Vue next() 的 append，见文件头注释）。
  * 收割不全（无 token / 无 SSR 模型 / 无 IsSelected 字段）→
  * { ok:false, kind:'harvest' }；选格不完整（勾不上或拼接缺格）→
- * { ok:false, kind:'select' }，由调用方回退浏览器链做权威分类
- * （尚未开放 / 已被约满），不在这里硬判。
+ * { ok:false, kind:'select' }，由调用方按业务终态（已被抢走）分类。
  */
 function buildTimeNextPayload(harvest, slotData) {
   const problems = []
@@ -692,14 +692,11 @@ function buildTimeNextPayload(harvest, slotData) {
  *   返回值另带附加字段 timings { validateMs, nextMs }（毫秒，未达阶段为
  *   null），供日常路径计时汇总用；既有调用方忽略即可。
  *   stage: harvest | validate | next | exception。
- *   kind: business | technical —— 供 bookOneBatch 决定是否回退 UI：
+ *   kind: business | technical —— 供调用方分类（出名单/留尾部）：
  *   只有 next 阶段收到官网可解析的 Result 非 Ok（明确业务拒绝）才是
- *   business：Validate 已通过说明申请数据本身没问题，Next 被拒只能是
- *   可用性/数量类业务规则，UI 提交同一申请必然同拒，不回退。其余失败
- *   （harvest 不全、validate 被拒、5xx/响应不可解析、异常）都是
- *   technical，照旧回退 UI 路径（失败时页面仍停在详情页，未产生提交；
- *   Next 已发出但结果不明的情况与 UI 路径的「结果无法确认」同级，
- *   后续由官网预约同步对账兜底）。
+ *   business。其余失败（harvest 不全、validate 被拒、5xx/响应不可
+ *   解析、异常）都是 technical；提交结果不明（超时等）由调用方
+ *   submitWithVerification 核实官网预约列表再定论。
  */
 async function submitViaApi({ req, page, html: htmlArg, platformConfig = {}, dryRun = false }) {
   // 分段计时（毫秒）：随返回值带出 timings { validateMs, nextMs }（未达
@@ -733,9 +730,9 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {}, dry
     }
     const v = parseValidateResponse(vText)
     if (!v.ok) {
-      // validate 阶段被拒可能是我方载荷问题（字段顺序/取值），UI 用真实
-      // 表单交互有机会成功 → 一律 technical、回退 UI（2026-12-02 同意
-      // 条款顺序 bug 的 E-203-000044 就是这一类）。
+      // validate 阶段被拒可能是我方载荷问题（字段顺序/取值）→ 一律
+      // technical（2026-12-02 同意条款顺序 bug 的 E-203-000044 就是
+      // 这一类），留尾部重试，不判被抢走。
       return { ok: false, stage: 'validate', kind: 'technical', message: `Validate 未通过（Result=${v.result || '?'}）${v.message ? ': ' + v.message : ''}`, timings }
     }
 
@@ -775,14 +772,14 @@ async function submitViaApi({ req, page, html: htmlArg, platformConfig = {}, dry
       return { ok: true, completeUrl: finalUrl, timings }
     }
     const snippet = stripTags(nText).replace(/\s+/g, ' ').trim().slice(0, 150)
-    // 失败分类（bookOneBatch 据此决定是否回退 UI）：响应里有可解析的
+    // 失败分类：响应里有可解析的
     // 站点 Result 且非 Ok = 官网明确业务拒绝。Validate 已通过说明申请
     // 数据本身没问题，Next 被拒只能是可用性/数量类业务规则，UI 提交
     // 同一申请必然同拒（2026-12-02 Variant C 模拟实测：数量超限
     // 「同一時間帯で予約可能な数量を超えているため」被拒后回退 UI 同错
-    // 再拒，整单白耗约 24 秒）→ kind:'business'，不回退。
+    // 再拒，整单白耗约 24 秒）→ kind:'business'。
     // 其余形态（5xx、响应不可解析、Result=Ok 但去向不明）都是技术性
-    // 失败 → kind:'technical'，照旧回退 UI。
+    // 失败 → kind:'technical'。
     if (parsed.result !== null && !parsed.ok) {
       const detail = parsed.message || snippet
       return {

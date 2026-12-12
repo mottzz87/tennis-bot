@@ -401,6 +401,8 @@ async function handleBook(body) {
     if (rr.HUMAN_INPUT_EXTRA_MS != null) platformConfig.HUMAN_INPUT_EXTRA_MS = Number(rr.HUMAN_INPUT_EXTRA_MS)
     // 演练（DRY_RUN）：窗口内注入，adapter 走到 Validate 即停、绝不提交
     if (rr.DRY_RUN === true) platformConfig.RELEASE_DRY_RUN = true
+    // 抢场模式（2026-12-12 复盘）：单日查询不回退整期、单请求超时 10s、未开放原地重试
+    platformConfig.RELEASE_GRAB = true
     console.log(`[booking-service] 放号窗口内 ${platformName}，操作停顿临时改为 ${platformConfig.HUMAN_DELAY_MIN}/${platformConfig.HUMAN_DELAY_MAX}ms${platformConfig.RELEASE_DRY_RUN ? '（演练 DRY_RUN，未提交）' : ''}`)
   }
 
@@ -409,11 +411,14 @@ async function handleBook(body) {
 
   try {
     let result
-    // 网络类失败（超时/断连/5xx）重试最多 2 次（每次重试都是全新浏览器会话）；
+    // 网络类失败（超时/断连/5xx）重试最多 2 次（每次重试都是全新 API 会话）；
     // 业务类失败（已被预约、未找到空闲时段等）立即返回，不重试。
     for (let attempt = 1; attempt <= 3; attempt++) {
       result = await adapter.book(slot, platformConfig)
       if (result.success) break
+      // 提交结果不明且已核实未订上（noRetry）：整单重试有重复下单风险，
+      // 不重试，交 monitor 尾部重试（选格阶段会以已被占收场，不会双订）
+      if (result.noRetry || result.dryRun) break
       if (attempt < 3 && RETRYABLE_BOOKING_MESSAGE.test(String(result.message || ''))) {
         console.log(`[booking-service] 预约重试 ${attempt}/2（${platformName} ${slot.place} ${slot.date} ${slot.time}）：${result.message}`)
         await new Promise(r => setTimeout(r, 1000))
@@ -498,6 +503,8 @@ async function handleBookBatch(body) {
       if (rr.HUMAN_DELAY_MAX != null) platformConfig.HUMAN_DELAY_MAX = Number(rr.HUMAN_DELAY_MAX)
       if (rr.HUMAN_INPUT_EXTRA_MS != null) platformConfig.HUMAN_INPUT_EXTRA_MS = Number(rr.HUMAN_INPUT_EXTRA_MS)
       if (rr.DRY_RUN === true) platformConfig.RELEASE_DRY_RUN = true
+      // 抢场模式（2026-12-12 复盘）：单日查询不回退整期、单请求超时 10s、未开放原地重试
+      platformConfig.RELEASE_GRAB = true
       console.log(`[booking-service] 放号窗口内 ${platformName}，操作停顿临时改为 ${platformConfig.HUMAN_DELAY_MIN}/${platformConfig.HUMAN_DELAY_MAX}ms${platformConfig.RELEASE_DRY_RUN ? '（演练 DRY_RUN，未提交）' : ''}`)
     }
 

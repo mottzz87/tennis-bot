@@ -1,13 +1,14 @@
 /**
  * Edogawa 预约执行
  *
- * 日常路径 bookSlot（2026-12-02 起 API 优先）：游客 HTTP 导航拿时间页 →
- * 同一 cookie jar 上 HTTP 登录 → postTimeNext → submitViaApi；技术失败
- * 回退下面的浏览器流程（行为与原实现一致）：
- *  Home → … → SearchCondition → 勾选该时段全部 some cells → Next → 合并时间页
- *    （跨面拼接如 "IF" 会一次勾选 I面+F面 的 some cells，合并页含多个 Place）
- *    → 按拼接序列逐小时勾选目标时段 → 次へ進む → (登录) → 申请明细 → 申込 → 确认弹窗 はい
- * 放号路径（prepareSession / bookBatchesWithPreparedSession）见文件后半。
+ * 日常路径 bookSlot：游客 HTTP 导航拿时间页 → 同一 cookie jar 上 HTTP
+ * 登录 → postTimeNext → submitViaApi。
+ * 2026-12-12 复盘改造（用户拍板）：浏览器回退彻底取消——API 失败直接按
+ * 技术失败返回（留名单/尾部重试），不再拉浏览器。bookSlotViaBrowser 等
+ * 浏览器函数保留不删（官网同步 reservations.js 仍用 loginFirst），但
+ * 预订路径不得再调用。放号主波改走并行 bookSlot（monitor 侧），预热
+ * 批量链（prepareSession / bookBatchesWithPreparedSession）保留但不再
+ * 被 monitor 触发，仅作手动批量入口，同样纯 API。
  */
 const { chromium } = require('playwright')
 const { humanType, humanPause, humanPauseAfterInput, setHumanPauseRange, captureFailureEvidence, jstParts, parseHHMM, formatDateDisplayFromIso } = require('@tennis-bot/utils')
@@ -47,6 +48,145 @@ function getReleaseOpenMs(platformConfig, now = Date.now()) {
 // 会话必须活得比循环久）。仅预热路径使用。
 function getGrabDeadlineMs(platformConfig, now = Date.now()) {
   return getReleaseOpenMs(platformConfig, now) + 30 * 60 * 1000
+}
+
+// 未开放判定（2026-12-12 实抢：11:59:24 首目标撞 E-203 未开放后回退
+// 浏览器折腾烧掉 39s）：放号时刻前提交被拒属正常，API 原地重试到开放，
+// 不判失败、不出名单。E-203 是站点业务错误码族（申込期間外等）。
+function isNotYetOpenMessage(message) {
+  return /E-203|申込期間外|予約申込期間外|期間外のため/.test(String(message || ''))
+}
+
+// 技术失败文案兜底带 timeout 词：monitor isGrabTakenFailure 靠正则分类，
+// 技术失败必须命中技术正则、留名单进尾部重试，绝不能被误判「已被抢走」。
+function technicalMessage(message) {
+  const msg = String(message || '未知技术失败')
+  return /timeout|timed out|ECONN|EAI_AGAIN|socket hang up|50[0-9]/i.test(msg) ? msg : `${msg} (timeout)`
+}
+
+// 提交结果不明判定：Validate/Next 请求超时/断连/5xx——请求可能已达
+// 服务器（2026-12-12 1/17 A面 Validate 30s 超时但实际已订上，被误判
+// 失败）。这类失败先核实官网预约列表再定论，绝不盲目重提/判被抢走。
+function isAmbiguousSubmit(api) {
+  if (!api || api.ok || api.kind !== 'technical') return false
+  if (api.stage === 'exception') return true
+  return /timeout|timed out|ECONN|EAI_AGAIN|socket hang up|abort|50[0-9]/i.test(String(api.message || ''))
+}
+
+// 解析官网预约列表页 HTML 的 dl/dt/dd 序列（与 reservations.js 的
+// parseReservationPairs 同口径，但这里吃裸 HTML 而非浏览器 DOM；
+// reservations.js 反向依赖本文件 loginFirst，故解析逻辑在此自备一份）。
+function parseReservationListHtml(html) {
+  const strip = t => String(t || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const pairs = []
+  const dlRe = /<dl\b[^>]*>([\s\S]*?)<\/dl>/gi
+  let m
+  while ((m = dlRe.exec(String(html || ''))) !== null) {
+    const dt = m[1].match(/<dt\b[^>]*>([\s\S]*?)<\/dt>/i)
+    const dd = m[1].match(/<dd\b[^>]*>([\s\S]*?)<\/dd>/i)
+    if (dt && dd) pairs.push({ dt: strip(dt[1]), dd: strip(dd[1]) })
+  }
+  const entries = []
+  let cur = null
+  for (const pair of pairs) {
+    if (pair.dt === '施設') {
+      cur = { facility: pair.dd }
+      entries.push(cur)
+    } else if (cur && pair.dt === '利用日' && !cur.dateText) cur.dateText = pair.dd
+    else if (cur && pair.dt === '時間帯' && !cur.timeText) cur.timeText = pair.dd
+  }
+  return entries.map(e => {
+    const dm = String(e.dateText || '').match(/(\d{4})\/(\d{1,2})\/(\d{1,2})/)
+    const tm = String(e.timeText || '').match(/(\d{1,2}):(\d{2})\s*～\s*(\d{1,2}):(\d{2})/)
+    return {
+      facility: e.facility || '',
+      date: dm ? `${dm[1]}-${dm[2].padStart(2, '0')}-${dm[3].padStart(2, '0')}` : null,
+      time: tm ? `${tm[1].padStart(2, '0')}:${tm[2]}-${tm[3].padStart(2, '0')}:${tm[4]}` : null
+    }
+  }).filter(e => e.date && e.time)
+}
+
+// 在官网预约条目里找与目标 slot 对应的预约（设施+日期+时段+面字母）。
+function matchReservationEntry(entries, slot) {
+  if (!slot) return null
+  const dateKey = String(slot.date || '').slice(0, 10)
+  const letter = courtLetter(slot.court)
+  for (const e of entries || []) {
+    if (e.date !== dateKey || e.time !== slot.time) continue
+    if (slot.place && !e.facility.includes(slot.place)) continue
+    if (letter && letter !== '?' && !e.facility.includes(`${letter}面`) && !e.facility.includes(`${String.fromCharCode(letter.charCodeAt(0) + 0xFEE0)}面`)) continue
+    return e
+  }
+  return null
+}
+
+/**
+ * 核实目标时段是否已在官网预约列表里（提交结果不明时用，同一已登录
+ * req 只读 GET，不新登录、不踢会话）。找到返回条目，未找到返回 null，
+ * 抓取/解析失败抛错（调用方按技术失败处理，绝不把「查不到」当成功）。
+ * dl 解析零条目时退到全文匹配（设施+日期+起止时刻齐全才算命中，
+ * 防 SSR 结构与浏览器 DOM 不一致时漏判已订上的单）。
+ */
+async function verifyBookedOnSite(req, slot) {
+  const res = await req('/user/ReservationCheckList')
+  const status = typeof res.status === 'function' ? res.status() : 0
+  const html = await res.text()
+  if (status >= 400) throw new Error(`预约列表 HTTP ${status}`)
+  if (/UserLoginInputModel/.test(html)) throw new Error('预约列表返回登录页（会话失效）')
+  const entries = parseReservationListHtml(html)
+  const hit = matchReservationEntry(entries, slot)
+  if (hit) return hit
+  if (entries.length === 0 && slot) {
+    const text = String(html).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')
+    const [y, mo, d] = String(slot.date || '').slice(0, 10).split('-').map(Number)
+    const dateText = `${y}/${mo}/${d}`
+    const [start, end] = String(slot.time || '').split('-')
+    if (slot.place && text.includes(slot.place) && text.includes(dateText)
+      && start && end && text.includes(start) && text.includes(end)) {
+      return { facility: slot.place, date: String(slot.date).slice(0, 10), time: slot.time, viaText: true }
+    }
+  }
+  return null
+}
+
+/**
+ * submitViaApi + 提交超时核实（bookSlotViaApi / bookOneBatch 共用）：
+ * 结果不明（超时/断连/5xx）时先查官网预约列表——订上按成功返回
+ * （verified:true）；查不到/查失败按技术失败返回，message 带 timeout
+ * 词且 noRetry=true（booking-service 不再整单重试防重复下单，monitor
+ * 尾部重试仍可再试，届时选格阶段会以已被占收场不会双订）。
+ * 演练（dryRun）绝不核实、绝不提交，原样返回。
+ */
+async function submitWithVerification({ req, slot, platformConfig = {}, dryRun = false, html, page, deps = {} }) {
+  const doSubmit = deps.submitViaApi || submitViaApi
+  const doVerify = deps.verifyBooked || verifyBookedOnSite
+  const api = await doSubmit({ req, html, page, platformConfig, dryRun })
+  if (dryRun || !isAmbiguousSubmit(api)) return api
+  try {
+    const hit = await doVerify(req, slot)
+    if (hit) {
+      console.log(`[edogawa] 提交结果不明已核实订上: ${slot.place} ${slot.date} ${slot.time}`)
+      return { ok: true, verified: true, completeUrl: null, timings: api.timings }
+    }
+    return {
+      ...api,
+      kind: 'technical',
+      noRetry: true,
+      message: technicalMessage(`提交结果不明，已核实官网列表未见该预约: ${api.message}`)
+    }
+  } catch (e) {
+    return {
+      ...api,
+      kind: 'technical',
+      noRetry: true,
+      message: technicalMessage(`提交结果不明，核实官网列表失败（${e.message}）: ${api.message}`)
+    }
+  }
 }
 
 // 里程碑短耗时（PR #31，与 utils/log-timestamp 的 formatDurationShort 同口径）：
@@ -119,8 +259,8 @@ function createReq(context, baseUrl) {
 // 单日查询的 DisplayTerm：页面表示期間四档 1日/1週間/2週間/1ヶ月 对应
 // 值 1/2/3/4（buildPeriodPlan 里 2=1週間、3=2週間、4=1ヶ月，与此一致）。
 // 单日查询只返回当天的数据（响应和 Next 模型都比整月小得多，抢场更快）。
-// 该值是按四档顺序推断的、未经站点实测确认：若站点不接受，
-// queryMonth 会返回空模型，调用方会回退到整期查询（见 getBatchTimePageUrl）。
+// 该值是按四档顺序推断的：若站点不接受，queryMonth 返回空模型，
+// 抢场路径按技术失败处理（日常路径回退整期查询，见 resolveDailyTimeUrl）。
 const SINGLE_DAY_TERM = '1'
 
 // 单日查询：SearchCondition 只查 dateKey 当天（DisplayTerm=1日）。
@@ -643,8 +783,13 @@ function parseYen(text) {
  * 整期回退（供 PR #37 计时行标注）。确定性失败（设施不可用 / 日期在
  * 窗口外 / 无空位 / Next 被拒）返回 { ok:false, message }，文案与原
  * bookSlot 逐字一致；网络等异常直接抛给调用方按技术失败处理。
+ * opts.singleDayOnly（放号抢场，2026-12-12 复盘）：绝不回退整期查询
+ * （实抢三目标各卡整期 30s 超时被误判被抢走）——单日无结果/异常一律
+ * 按技术失败返回（message 带 timeout 词，留名单进尾部重试）；未开放
+ * 拒绝（E-203）带 notYetOpen 标记返回，供调用方原地重试到开放。
+ * 日常手动预订不传此选项，保留整期回退保成功率。
  */
-async function resolveDailyTimeUrl(req, slotData, scanDays, startOffset) {
+async function resolveDailyTimeUrl(req, slotData, scanDays, startOffset, opts = {}) {
   const nav = await navigateToMonth(req, [slotData.place], scanDays, startOffset)
   if (!nav) return { ok: false, message: `导航失败，设施 ${slotData.place} 不可用或站点变动` }
   const { formFields, token3, periods } = nav
@@ -673,8 +818,15 @@ async function resolveDailyTimeUrl(req, slotData, scanDays, startOffset) {
       const timePath = await nextToTimePage(req, day, dayCells, formFields, token3, dateKey, SINGLE_DAY_TERM)
       return { ok: true, timeUrl: toTimeUrl(timePath), fellBack: false }
     }
+    if (opts.singleDayOnly) {
+      return { ok: false, kind: 'technical', message: technicalMessage(`单日查询无结果（抢场不走整期回退）: ${slotData.place} ${dateKey}`) }
+    }
     console.log(`[edogawa] 日常导航单日查询无结果，回退整期查询（${slotData.place} ${dateKey}）`)
   } catch (e) {
+    if (opts.singleDayOnly) {
+      if (isNotYetOpenMessage(e.message)) return { ok: false, notYetOpen: true, message: e.message }
+      return { ok: false, kind: 'technical', message: technicalMessage(`单日查询失败（抢场不走整期回退）: ${e.message}`) }
+    }
     console.log(`[edogawa] 日常导航单日查询失败（${e.message}），回退整期查询（${slotData.place} ${dateKey}）`)
   }
 
@@ -843,19 +995,22 @@ function formatDailyFallbackLine(browserMs, totalMs) {
  *   { outcome:'final', result }   —— 已有定论（成功 / 导航确定性失败 /
  *                                    官网业务拒绝），result 与 bookSlot
  *                                    既有返回形状一致；
- *   { outcome:'technical', reason } —— 技术失败，调用方回退浏览器流程。
+ *   { outcome:'technical', reason } —— 技术失败，bookSlot 直接按技术
+ *                                    失败返回（2026-12-12 起无浏览器回退）。
  * 业务拒绝的 result.message 不含 timeout/5xx/ECONN 等词，不会命中
  * booking-service 预订池的 RETRYABLE_BOOKING_MESSAGE（业务失败不重试，
  * 与现状语义一致）。
+ * 抢场模式（platformConfig.RELEASE_GRAB，booking-service 在放号窗口
+ * 注入；演练 DRY_RUN 同样算）：单日查询不回退整期、单请求超时 10s。
  */
-async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, startOffset, deps = {}) {
+async function bookSlotViaApiOnce(adapter, slotData, platformConfig, scanDays, startOffset, deps = {}) {
   const baseUrl = adapter._baseUrl
   const createClient = deps.createHttpClient || createHttpClient
   const doLogin = deps.performLogin || performLogin
   const doResolve = deps.resolveDailyTimeUrl || resolveDailyTimeUrl
   const doPostTimeNext = deps.postTimeNext || postTimeNext
-  const doSubmit = deps.submitViaApi || submitViaApi
-  const client = createClient(baseUrl)
+  const fast = !!(platformConfig.RELEASE_GRAB || platformConfig.RELEASE_DRY_RUN)
+  const client = createClient(baseUrl, undefined, { timeoutMs: fast ? 10000 : 30000 })
   const req = client.req
 
   // 分段计时（毫秒）：每单结束打一行 [日常] 计时 汇总（成功/失败都打，
@@ -868,7 +1023,7 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   let nav
   const navStartedAt = Date.now()
   try {
-    nav = await doResolve(req, slotData, scanDays, startOffset)
+    nav = await doResolve(req, slotData, scanDays, startOffset, { singleDayOnly: fast })
   } catch (e) {
     seg.nav = Date.now() - navStartedAt
     logTiming('导航')
@@ -878,11 +1033,11 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
   seg.navFallback = !!(nav && nav.fellBack)
   if (!nav.ok) {
     logTiming('导航')
+    if (nav.kind === 'technical') return { outcome: 'technical', reason: nav.message }
     return { outcome: 'final', result: { success: false, message: nav.message } }
   }
 
-  // 2. 同一 jar 上 HTTP 登录（失败一律技术失败 → 回退浏览器，浏览器流程
-  //    自带 Next 后登录，能绕开 HTTP 登录自身的偶发问题）
+  // 2. 同一 jar 上 HTTP 登录（失败一律技术失败返回，不回退浏览器）
   const loginStartedAt = Date.now()
   const login = await doLogin(client, process.env.EDOGAWA_USER_ID, process.env.EDOGAWA_PASSWORD)
   seg.login = Date.now() - loginStartedAt
@@ -891,13 +1046,22 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
     return { outcome: 'technical', reason: `HTTP 登录未成功（${login.stage}/${login.kind}: ${login.message}）` }
   }
 
-  // 3. 时间页跳（任一 stage 失败都是技术失败 → 回退浏览器重走全流程）
+  // 3. 时间页跳：选不到格（stage=select）是业务终态（已被抢走）直接
+  //    定论；其余 stage 按技术失败（message 带 timeout 词留尾部重试）。
+  //    未开放拒绝（E-203）由外层 bookSlotViaApi 原地重试到开放。
   const hopStartedAt = Date.now()
   const hop = await doPostTimeNext({ req, timeUrl: nav.timeUrl, slot: slotData })
   seg.hop = Date.now() - hopStartedAt
   if (!hop.ok) {
     logTiming('选时')
-    return { outcome: 'technical', reason: `API 时间页跳未成功（${hop.stage}: ${hop.message}）` }
+    if (hop.stage === 'select') {
+      return { outcome: 'final', result: { success: false, kind: 'business', message: hop.message } }
+    }
+    if (platformConfig.RELEASE_DRY_RUN) {
+      const hopKind = hop.stage === 'next' ? 'business' : 'technical'
+      return { outcome: 'final', result: { success: false, dryRun: false, kind: hopKind, message: `演练失败（时间页跳未成功 ${hop.stage}: ${hop.message}）` } }
+    }
+    return { outcome: 'technical', reason: technicalMessage(`API 时间页跳未成功（${hop.stage}: ${hop.message}）`) }
   }
 
   // 3.5 选格覆盖校验（2026-12-02 实测教训：请求 3h、其中 1 格已被占，
@@ -925,13 +1089,13 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
     }
   }
 
-  // 4. 详情页直提：成功成定论；Next 阶段业务拒绝成定论（不回退，与
-  //    放号路径 PR #23 同一规则）；其余（harvest/Validate/技术性 Next）
-  //    回退浏览器——失败时未产生提交，浏览器流程从头走不会重复预订
-  //    （若 Next 实际已成功但结果不明，时段已被本单占住，浏览器流程会
-  //    在选格阶段以「已被预约」收场，不会双订；与 bookOneBatch 的既有
-  //    口径一致，最终由官网预约同步对账）。
-  const api = await doSubmit({ req, html: hop.html, platformConfig, dryRun: !!platformConfig.RELEASE_DRY_RUN })
+  // 4. 详情页直提：成功/业务拒绝成定论；提交结果不明（超时等）先核实
+  //    官网预约列表再定论（submitWithVerification）；其余技术失败直接
+  //    返回（无浏览器回退）。
+  const api = await submitWithVerification({
+    req, slot: slotData, platformConfig,
+    dryRun: !!platformConfig.RELEASE_DRY_RUN, html: hop.html, deps
+  })
   // Validate/Next 两段由 submitViaApi 内部计时随返回值带出（timings）
   if (api.timings) {
     seg.validate = api.timings.validateMs
@@ -950,19 +1114,55 @@ async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, start
     return { outcome: 'final', result: { success: false, dryRun: true, message: `演练未提交: ${slotData.place} ${slotData.date} ${slotData.time}` } }
   }
   if (api.kind === 'business') {
-    console.log(`[edogawa] 日常预订 API 直提被官网业务拒绝，不回退浏览器（${slotData.place} ${slotData.date} ${slotData.time}）: ${api.message}`)
+    console.log(`[edogawa] 日常预订 API 直提被官网业务拒绝（${slotData.place} ${slotData.date} ${slotData.time}）: ${api.message}`)
     logTiming('提交')
-    return { outcome: 'final', result: { success: false, message: `官网业务拒绝: ${api.message}` } }
+    return { outcome: 'final', result: { success: false, kind: 'business', message: `官网业务拒绝: ${api.message}` } }
   }
   logTiming(api.stage === 'validate' ? '验证' : '提交')
   if (platformConfig.RELEASE_DRY_RUN) {
     return { outcome: 'final', result: { success: false, dryRun: false, kind: 'technical', message: `演练失败（API 直提未成功 ${api.stage}: ${api.message}）` } }
   }
-  return { outcome: 'technical', reason: `API 直提未成功（${api.stage}: ${api.message}）` }
+  return {
+    outcome: 'technical',
+    reason: technicalMessage(`API 直提未成功（${api.stage}: ${api.message}）`),
+    ...(api.noRetry ? { noRetry: true } : {})
+  }
 }
 
 /**
- * 执行预约（日常路径）：API 优先，技术失败回退浏览器流程。
+ * bookSlotViaApi 外层：抢场模式下撞未开放拒绝（E-203/申込期間外）且
+ * 未到开放时刻后 10 秒时，约 1 秒间隔原地重试整链（每轮新 jar），
+ * 不判失败烧掉目标（2026-12-12 首目标教训）。开放后仍被拒则按原
+ * 结果返回（业务/技术分类不变，monitor 尾部重试兜底）。日常模式
+ * 不重试。演练同样重试但绝不提交（dryRun 在 submitViaApi 内停住）。
+ */
+async function bookSlotViaApi(adapter, slotData, platformConfig, scanDays, startOffset, deps = {}) {
+  const once = deps.bookSlotViaApiOnce || bookSlotViaApiOnce
+  const fast = !!(platformConfig.RELEASE_GRAB || platformConfig.RELEASE_DRY_RUN)
+  const openMs = getReleaseOpenMs(platformConfig)
+  let attempt = 0
+  while (true) {
+    attempt++
+    const outcome = await once(adapter, slotData, platformConfig, scanDays, startOffset, deps)
+    if (!fast || attempt >= 120) return outcome
+    const message = outcome && outcome.outcome === 'final'
+      ? (outcome.result && outcome.result.message)
+      : (outcome && outcome.reason)
+    if (!isNotYetOpenMessage(message)) return outcome
+    // 只在开放前 2 分钟内原地等（monitor 11:59 启动）；窗口内更早的
+    // 手动预订撞未开放直接返回，不挂着占并行池等到 12:00。
+    if (Date.now() < openMs - 120000 || Date.now() >= openMs + 10000) return outcome
+    if (attempt === 1 || attempt % 10 === 0) {
+      console.log(`[edogawa] 尚未开放（${slotData.place} ${slotData.date} ${slotData.time}），1 秒后重试（第 ${attempt} 次）`)
+    }
+    await new Promise(r => setTimeout(r, deps.retryDelayMs != null ? deps.retryDelayMs : 1000))
+  }
+}
+
+/**
+ * 执行预约（日常/并行抢场路径）：纯 API，技术失败直接返回
+ * { success:false, kind:'technical' }（2026-12-12 用户拍板取消
+ * 浏览器回退；失败留名单/尾部重试，不再拉浏览器折腾）。
  * @param {EdogawaAdapter} adapter - 平台适配器（提供 _baseUrl）
  * @param {Object} slotData - { place, court, date, start, end, time, ... }
  * @param {Object} platformConfig - 平台配置（SCAN_DAYS / BOOK_*）
@@ -984,24 +1184,26 @@ async function bookSlot(adapter, slotData, platformConfig, deps = {}) {
   }
 
   const viaApi = deps.bookSlotViaApi || bookSlotViaApi
-  const viaBrowser = deps.bookSlotViaBrowser || bookSlotViaBrowser
-  const bookStartedAt = Date.now()
   let apiOutcome = null
   try {
-    apiOutcome = await viaApi(adapter, slotData, platformConfig, scanDays, startOffset)
+    apiOutcome = await viaApi(adapter, slotData, platformConfig, scanDays, startOffset, deps)
   } catch (e) {
-    apiOutcome = { outcome: 'technical', reason: `API 路径异常: ${e.message}` }
+    apiOutcome = { outcome: 'technical', reason: technicalMessage(`API 路径异常: ${e.message}`) }
   }
   if (apiOutcome && apiOutcome.outcome === 'final') return apiOutcome.result
-  console.log(`[edogawa] 日常预订 API 路径未成功（${apiOutcome ? apiOutcome.reason : '未知原因'}），回退浏览器流程`)
-  const browserStartedAt = Date.now()
-  const browserResult = await viaBrowser(adapter, slotData, platformConfig, scanDays, startOffset)
-  console.log(formatDailyFallbackLine(Date.now() - browserStartedAt, Date.now() - bookStartedAt))
-  return browserResult
+  const reason = (apiOutcome && apiOutcome.reason) || '未知原因'
+  console.log(`[edogawa] 预订 API 未成功（技术失败，不回退浏览器）: ${reason}`)
+  return {
+    success: false,
+    kind: 'technical',
+    message: technicalMessage(reason),
+    ...(apiOutcome && apiOutcome.noRetry ? { noRetry: true } : {})
+  }
 }
 
 /**
- * 日常预订浏览器流程（原 bookSlot 实现，行为不变）：开浏览器 → 导航 →
+ * 日常预订浏览器流程（2026-12-12 起预订路径不再调用，保留备查）：
+ * 开浏览器 → 导航 →
  * 打开时间页勾选 → 次へ進む →（登录）→ 填表 → 提交。
  * 导航段与 API 路径共用 resolveDailyTimeUrl（同一 req 语义，文案一致）。
  */
@@ -1098,10 +1300,8 @@ const BATCH_SLOTS_PER_APPLICATION = 1
  *   - 停靠保活由 booking-service 的 parked-session 管理器驱动：它对 entry.page
  *     调 reload()、对 entry.browser 调 close()。这里给两个薄垫片——
  *     page.reload → session.keepAlive()（轻量 GET Home，掉线自动重登）、
- *     browser.close → session.close()。垫片 page 绝不会被当作真实页面
- *     驱动：bookBatchesWithPreparedSession 按 httpSession 标记分流，
- *     需要 UI 回退时才临时拉起真浏览器（见该函数 ensurePage）。
- * 任何失败（含异常）都返回 null，由 prepareSession 回退浏览器路径。
+ *     browser.close → session.close()。
+ * 失败返回 { success:false, message }（2026-12-12 起不再回退浏览器登录）。
  */
 async function prepareHttpSession(adapter, platformConfig, firstSlot, pauseRange) {
   const baseUrl = adapter._baseUrl
@@ -1111,8 +1311,8 @@ async function prepareHttpSession(adapter, platformConfig, firstSlot, pauseRange
       password: process.env.EDOGAWA_PASSWORD
     })
     if (!login.ok) {
-      console.log(`[edogawa] 预热：HTTP 登录未成功（${login.stage}/${login.kind}: ${login.message}），回退浏览器登录`)
-      return null
+      console.log(`[edogawa] 预热：HTTP 登录未成功（${login.stage}/${login.kind}: ${login.message}）`)
+      return { success: false, message: `HTTP 登录未成功（${login.stage}/${login.kind}: ${login.message}）` }
     }
     const session = login.session
     const homeUrl = `${baseUrl}/user/Home`
@@ -1149,17 +1349,15 @@ async function prepareHttpSession(adapter, platformConfig, firstSlot, pauseRange
       pauseRange
     }
   } catch (e) {
-    console.log(`[edogawa] 预热：HTTP 会话准备异常（${e.message}），回退浏览器登录`)
-    return null
+    console.log(`[edogawa] 预热：HTTP 会话准备异常（${e.message}）`)
+    return { success: false, message: `HTTP 会话准备异常: ${e.message}` }
   }
 }
 
 /**
- * 预热准备：登录-first，返回常驻的唯一登录会话（不关闭浏览器）。
- * 有首个目标时：登录后现取该目标的时间页地址，停在时间选择页上
- * （12:00 第一批直接在该页选时段，不用再跑导航链）；无目标或时间页
- * 不可达时退回常驻 Home（预热仍算成功，抢场时按批次现取时间页）。
- * 失败时关闭浏览器并返回原因。
+ * 预热准备：纯 HTTP 登录，返回常驻会话（不打开浏览器，2026-12-12 起
+ * HTTP 登录失败直接报失败，不再回退浏览器登录）。monitor 已不再触发
+ * 预热（主波改并行 bookSlot），本入口保留作手动批量用。
  */
 async function prepareSession(adapter, platformConfig, firstSlot) {
   const baseUrl = adapter._baseUrl
@@ -1168,47 +1366,8 @@ async function prepareSession(adapter, platformConfig, firstSlot) {
     return { success: false, message: 'EDOGAWA_USER_ID / EDOGAWA_PASSWORD 未配置' }
   }
   setHumanPauseRange(platformConfig.HUMAN_DELAY_MIN, platformConfig.HUMAN_DELAY_MAX, platformConfig.HUMAN_INPUT_EXTRA_MS)
-  // 记下本次设定的停顿区间，供抢场循环结束时恢复（抢场时临时置 0）
   const pauseRange = { min: platformConfig.HUMAN_DELAY_MIN, max: platformConfig.HUMAN_DELAY_MAX, extra: platformConfig.HUMAN_INPUT_EXTRA_MS }
-  // 纯 HTTP 登录优先（2026-12-02）：登录本身是站点 Vue 应用的一次
-  // axios POST（见 http-login.js），能用接口建立会话就不开浏览器；
-  // HTTP 登录未成功才回退下面的浏览器 loginFirst（行为与此前一致）。
-  const httpPrepared = await prepareHttpSession(adapter, platformConfig, firstSlot, pauseRange)
-  if (httpPrepared) return httpPrepared
-  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] })
-  try {
-    const context = await browser.newContext({ userAgent: USER_AGENT })
-    const page = await context.newPage()
-    // 先登录（预热专属；常规路径仍在 Next 后登录）
-    const loginVerified = await loginFirst(page, baseUrl)
-    const homeUrl = `${baseUrl}/user/Home`
-    const deadlineMs = getGrabDeadlineMs(platformConfig)
-    // 停在首个目标的时间选择页上（12:00 第一批直接开抢）；失败则退回 Home
-    let timeUrl = null
-    let parkedTarget = null
-    if (firstSlot && firstSlot.place && firstSlot.date) {
-      try {
-        const req = createReq(context, baseUrl)
-        timeUrl = await getBatchTimePageUrl(req, adapter, [firstSlot], platformConfig)
-        await page.goto(timeUrl, { waitUntil: 'domcontentloaded' })
-        await page.waitForSelector('.fixed-bottom ul.buttons button[class*="btn-primary"]', { state: 'attached', timeout: 20000 })
-        parkedTarget = { place: firstSlot.place, date: String(firstSlot.date).slice(0, 10) }
-        console.log(`[edogawa] 预热完成：单会话已登录并常驻时间选择页（${parkedTarget.place} ${parkedTarget.date}，登录${loginVerified ? '已确认' : '未确认'}，循环截止 ${new Date(deadlineMs).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false })} JST）`)
-      } catch (e) {
-        console.log(`[edogawa] 预热：时间选择页停放失败（${e.message}），退回常驻 Home`)
-        timeUrl = null
-        parkedTarget = null
-        await page.goto(homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
-      }
-    } else {
-      console.log(`[edogawa] 预热完成：单会话已登录并常驻 Home（无首个目标，登录${loginVerified ? '已确认' : '未确认'}，循环截止 ${new Date(deadlineMs).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false })} JST）`)
-    }
-    return { success: true, browser, context, page, homeUrl, timeUrl, parkedTarget, deadlineMs, loginVerified, preparedAt: Date.now(), pauseRange }
-  } catch (e) {
-    await browser.close().catch(() => {})
-    console.log(`[edogawa] 预热失败:`, e.message)
-    return { success: false, message: e.message }
-  }
+  return prepareHttpSession(adapter, platformConfig, firstSlot, pauseRange)
 }
 
 // 把锁定目标按（设施，日期）分组，每组按开始时间先后切成每批最多
@@ -1248,9 +1407,11 @@ function groupSlotsIntoBatches(slots, batchSize = BATCH_SLOTS_PER_APPLICATION) {
 //   1) 直接进日期选择页：GET /user/AvailabilityCheckApplySelectDays →
 //      单日查询 → Next。预约完成后站点可能挡回该页（“Homeに戻り”），此时走 2)；
 //   2) 完整导航链：navigateToMonth（Home → 设施选择 → 日期选择）→
-//      单日查询 → Next；单日查询无结果时再回退到整期查询（防 DisplayTerm=1
-//      不被站点接受）。
-// 失败时抛错（由调用方按“尚未开放/已约满”分类处理）。
+//      单日查询 → Next。
+// 2026-12-12 复盘：取消整期查询回退（实抢三目标各卡整期 30s 超时被
+// 误判被抢走）——单日无结果按技术失败抛错（message 带 timeout 词，
+// 留名单进尾部重试），绝不写「可能已被预约」误导分类。
+// 失败时抛错（由调用方按“尚未开放/技术失败”分类处理）。
 async function getBatchTimePageUrl(req, adapter, batch, platformConfig) {
   const baseUrl = adapter._baseUrl
   const place = batch[0].place
@@ -1302,21 +1463,13 @@ async function getBatchTimePageUrl(req, adapter, batch, platformConfig) {
   const { formFields, token3, periods } = nav
   const period = periods.find(p => p.startDate <= dateKey && dateKey <= p.endDate)
   if (!period) throw new Error(`未找到 ${place} ${dateKey} 的空位（目标日期在扫描窗口外）`)
-  // 先单日查询；无结果时回退到整期查询（防 DisplayTerm=1 不被站点接受）
-  let month = await querySingleDay(req, formFields, token3, dateKey)
-  let startDate = dateKey
-  let displayTerm = SINGLE_DAY_TERM
-  let someCells = collectCells(month)
+  const month = await querySingleDay(req, formFields, token3, dateKey)
+  const someCells = collectCells(month)
   if (someCells.length === 0) {
-    console.log(`[edogawa] 单日查询无结果，回退到整期查询（${period.startDate}，DisplayTerm=${period.displayTerm}）`)
-    month = await queryMonth(req, formFields, token3, period.startDate, period.displayTerm)
-    startDate = period.startDate
-    displayTerm = period.displayTerm
-    someCells = collectCells(month)
+    throw new Error(technicalMessage(`单日查询无结果（不走整期回退）: ${place} ${dateKey}`))
   }
-  if (someCells.length === 0) throw new Error(`未找到 ${place} ${dateKey} 的空位（可能已被预约）`)
-  const timePath = await nextToTimePage(req, month, someCells, formFields, token3, startDate, displayTerm)
-  console.log(`[edogawa] 时间页（完整导航链，${displayTerm === SINGLE_DAY_TERM ? '单日查询' : '整期查询'}）: ${place} ${dateKey}`)
+  const timePath = await nextToTimePage(req, month, someCells, formFields, token3, dateKey, SINGLE_DAY_TERM)
+  console.log(`[edogawa] 时间页（完整导航链，单日查询）: ${place} ${dateKey}`)
   return toUrl(timePath)
 }
 
@@ -1383,40 +1536,15 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
   const openMs = getReleaseOpenMs(platformConfig)
   const batches = groupSlotsIntoBatches(slots)
   const results = []
-  // 两种会话形态：
-  //   浏览器形态（prepared.page 为真实页面）：与此前一致，req 来自浏览器 context。
-  //   HTTP 形态（prepared.httpSession）：req 来自纯接口会话，page 初始为
-  //   null；某批落到 UI 回退时才经 ensurePage 临时拉起浏览器并用同一账号
-  //   loginFirst——注意单点登录，浏览器登录可能顶掉 HTTP 会话，所以拉起
-  //   后本轮 req 换成浏览器 context 的 req（与浏览器同一会话），后续
-  //   批次的 API 链与 UI 回退都继续用这套浏览器会话，不再回 HTTP 会话。
+  // 纯 API 会话（2026-12-12 起无浏览器回退）：prepareSession 只产出
+  // HTTP 会话；兼容旧浏览器形态 prepared 时 req 来自其 context，
+  // page 仅用于批次间回 Home，绝不驱动 UI 填表。
   const isHttp = !!prepared.httpSession
-  // 里程碑逐目标短标签：短场馆名+面 月-日 时段（如「谷河内Ｂ面 01-15 12:00-14:00」）
   const msLabel = s => `${platformConfig?.PLACE_MAP?.[s.place]?.short || s.place}${s.court || ''} ${String(s.date || '').slice(5)} ${s.time || ''}`
   const grabStartedAt = Date.now()
   let deadlineHit = false
-  let page = isHttp ? null : prepared.page
-  let req = isHttp ? prepared.httpSession.req : createReq(prepared.context, adapter._baseUrl)
-  let extraBrowser = null // HTTP 形态下中途拉起的浏览器，整轮结束时关闭
-  let usedBrowserFallback = false // 本轮是否发生过 HTTP→浏览器切换（切换后原 HTTP 会话已被单点登录顶掉）
-  const ensurePage = async () => {
-    if (page) return { page, req }
-    console.log('[edogawa] HTTP 会话：本批需要 UI 回退，临时拉起浏览器并登录')
-    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] })
-    try {
-      const context = await browser.newContext({ userAgent: USER_AGENT })
-      const p = await context.newPage()
-      await loginFirst(p, adapter._baseUrl)
-      extraBrowser = browser
-      usedBrowserFallback = true
-      page = p
-      req = createReq(context, adapter._baseUrl)
-      return { page, req }
-    } catch (e) {
-      await browser.close().catch(() => {})
-      throw e
-    }
-  }
+  const page = isHttp ? null : prepared.page
+  const req = isHttp ? prepared.httpSession.req : createReq(prepared.context, adapter._baseUrl)
   // PR #51 插入单条（开抢进行中用户手点的单条预约）：booking-service 经
   // opts.serveInsert 把队列交给本循环——每批之间取走一笔，用同一常驻会话
   // （当前 page/req，不新登录、不踢会话）按单批语义顺手订掉，结果由钩子
@@ -1427,9 +1555,9 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
   const bookBatchFn = opts.bookBatchFn || bookOneBatch
   const insertedBooked = new Map() // uid -> { message, fee }
   const bookWithSession = async (slot) => {
-    const ir = await bookBatchFn(page, req, adapter, [slot], platformConfig, deadline, openMs, { ensurePage })
+    const ir = await bookBatchFn(page, req, adapter, [slot], platformConfig, deadline, openMs, {})
     const okIns = (ir.booked || []).some(x => x.uid === slot.uid)
-    if (page) await page.goto(homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+    if (page && typeof page.goto === 'function') await page.goto(homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
     return { success: okIns, message: ir.message, fee: okIns ? (ir.fee || null) : null }
   }
   console.log(`[edogawa] 预热单会话顺序抢开始：${slots.length} 个目标 → ${batches.length} 批（每批最多 ${BATCH_SLOTS_PER_APPLICATION} 个），截止 ${new Date(deadline).toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false })} JST`)
@@ -1458,11 +1586,11 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
       // 第一批：若预热时已常驻在该批的时间选择页上，直接用该页（不重新导航）
       // HTTP 形态下 presetTimeUrl 只是预先取好的地址（无常驻页面），
       // bookOneBatch 的 API 链同样直用，语义一致。
-      let batchOpts = { ensurePage }
+      let batchOpts = {}
       if (bi === 0 && preparedTimeUrl && parkedTarget
         && batch[0].place === parkedTarget.place
         && String(batch[0].date).slice(0, 10) === parkedTarget.date) {
-        batchOpts = { ensurePage, presetTimeUrl: preparedTimeUrl }
+        batchOpts = { presetTimeUrl: preparedTimeUrl }
       }
       const batchStartedAt = Date.now()
       if (batch.length === 1 && insertedBooked.has(batch[0].uid)) {
@@ -1486,7 +1614,7 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
             console.log(`[放号] 抢 ✓ ${msLabel(s)} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
           } else {
             const reason = droppedMap.get(s.uid) || r.message
-            results.push({ slot: s, success: false, dryRun: !!r.dryRun, kind: r.kind || null, message: reason, fee: null })
+            results.push({ slot: s, success: false, dryRun: !!r.dryRun, kind: r.kind || null, ...(r.noRetry ? { noRetry: true } : {}), message: reason, fee: null })
             console.log(`[放号] 抢 ✗ ${msLabel(s)} ${reason} ${fmtDurationMs(Date.now() - batchStartedAt)}`)
           }
         }
@@ -1496,7 +1624,7 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
       // 所以每批结束后都回 Home；下一批先试直接进日期选择页做单日查询，
       // 被拒时再从 Home 重走完整导航链（见 getBatchTimePageUrl）。
       // HTTP 形态且全程未拉起浏览器时 page 为 null，无页可回，跳过。
-      if (page) await page.goto(homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+      if (page && typeof page.goto === 'function') await page.goto(homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
       // PR #51：批次间隙服务一笔排队中的插入单条（用同一常驻会话顺手订，
       // 不新登录）。只在截止前服务；没轮到的由 booking-service 在批次
       // 收尾时走日常路径订掉。插入成败不影响批次继续。
@@ -1526,10 +1654,9 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
       }
     }
   } finally {
-    // 整轮收尾（PR #32）：默认不销毁停靠会话——teardownPreparedRun 把它
-    // 还原到可复用状态，booking-service 继续保活到过期上限供下一波复用；
-    // 仅浏览器回退切换路径按旧逻辑销毁并置 sessionDead。
-    await teardownPreparedRun(prepared, { usedBrowserFallback, extraBrowser, page, homeUrl })
+    // 整轮收尾（PR #32）：不销毁停靠会话——teardownPreparedRun 把它
+    // 还原到可复用状态，booking-service 继续保活到过期上限供下一波复用。
+    await teardownPreparedRun(prepared, { usedBrowserFallback: false, extraBrowser: null, page, homeUrl })
     // 恢复预热时设定的停顿区间，避免影响之后的常规预约
     if (prepared.pauseRange) {
       setHumanPauseRange(prepared.pauseRange.min, prepared.pauseRange.max, prepared.pauseRange.extra)
@@ -1542,7 +1669,7 @@ async function bookBatchesWithPreparedSession(adapter, prepared, slots, platform
     success: okCount > 0,
     results,
     message: `单会话顺序抢：成功 ${okCount}/${slots.length} 个`,
-    sessionReusable: !usedBrowserFallback
+    sessionReusable: true
   }
 }
 
@@ -1568,268 +1695,93 @@ async function teardownPreparedRun(prepared, { usedBrowserFallback, extraBrowser
   }
 }
 
-// 抢一批（一个时段，一次申请）。
-// 流程：取时间页 → 勾选 → Next → 填表 → 提交。
-// 一个时段勾不上时按“尚未开放/已约满”处理（放号时刻前 2 秒循环等开门，
-// 时刻后即判失败、马上抢下一个，不在一个已被约满的时段上空转）。
-// 时间页地址一批只取一次并复用（放号时刻前重取无意义，站点 gate 在时间页的 Next）。
-// 快路径（本函数只走预热抢场）：步骤间不等固定时长，见 clickNext/submitApply 的 fast 选项。
-// 返回 { success（至少约到一个）, message, fee, booked: [slot], dropped: [{ slot, reason }] }。
+// 抢一批（一个时段，一次申请），纯 API（2026-12-12 起无浏览器回退）：
+// 取时间页（单日查询）→ postTimeNext → submitWithVerification。
+// 未开放拒绝（E-203/申込期間外）且未到开放后 10 秒时约 1 秒原地重试；
+// 选不到格 = 业务终态（已被抢走）；其余失败 = 技术失败（message 带
+// timeout 词，留名单进尾部重试）。演练（RELEASE_DRY_RUN）走到
+// Validate 即停、绝不提交，失败不占成功名额（dryRun:false + kind）。
+// 返回 { success, message, fee, booked, dropped, dryRun?, kind?, noRetry? }。
+// opts.deps 仅供单测注入。
 async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline, openMs, opts = {}) {
   const batchLabel = batch.map(s => `${s.place} ${s.date} ${s.time}`).join(' + ')
-  const label = `edogawa-prepared-batch-${batch[0].place}-${batch[0].date}`
+  const deps = opts.deps || {}
+  const doGetTimeUrl = deps.getBatchTimePageUrl || getBatchTimePageUrl
+  const doPostTimeNext = deps.postTimeNext || postTimeNext
+  const dryRun = !!platformConfig.RELEASE_DRY_RUN
+  if (batch.length !== 1) {
+    const message = technicalMessage(`批量目标数 ${batch.length} 不支持纯 API 单批（每批须为 1 个时段）`)
+    return { success: false, kind: 'technical', message, fee: null, booked: [], dropped: batch.map(s => ({ slot: s, reason: message })) }
+  }
+  const slot = batch[0]
+  let timeUrl = opts.presetTimeUrl || null
   let attempt = 0
   let lastError = ''
-  // opts.presetTimeUrl：预热时已常驻在该批的时间选择页上（第一批），直接用它
-  let timeUrl = opts.presetTimeUrl || null
-  // 会话形态兼容（HTTP 会话时 page 初始为 null）：API 链只用 curReq；
-  // 落到浏览器链时经 opts.ensurePage 拉起真浏览器后把 curPage/curReq
-  // 换成浏览器会话的（见 bookBatchesWithPreparedSession 的 ensurePage）。
-  // 取证与重试等待在无页面时跳过/用定时器替代，不让形态差异打断批量。
-  let curPage = page
-  let curReq = req
-  const evidence = async () => { if (curPage) await captureFailureEvidence(curPage, label) }
-  const waitRetry = async () => {
-    if (curPage) await curPage.waitForTimeout(2000)
-    else await new Promise(r => setTimeout(r, 2000))
-  }
+  const fail = (kind, message, extra = {}) => ({
+    success: false, kind, message, fee: null, booked: [],
+    dropped: [{ slot, reason: message }], ...extra
+  })
   while (true) {
     attempt++
     if (Date.now() >= deadline) {
       return {
-        success: false,
-        message: `已到截止时间（${attempt - 1} 次尝试，未抢到${lastError ? '；最后一次：' + lastError : ''}）`,
-        fee: null,
-        booked: [],
-        dropped: batch.map(s => ({ slot: s, reason: '已到截止时间，未开抢' }))
+        success: false, kind: 'technical',
+        message: technicalMessage(`已到截止时间（${attempt - 1} 次尝试，未抢到${lastError ? '；最后一次：' + lastError : ''}）`),
+        fee: null, booked: [], dropped: [{ slot, reason: '已到截止时间，未开抢' }]
       }
     }
+    // 未开放重试判定：开放时刻后 10 秒内仍可重试（站点时钟/负载偏差），
+    // 之后按原结果定论，不在一个目标上空转烧掉后面的目标。
+    const retryNotYetOpen = async (message) => {
+      if (!isNotYetOpenMessage(message)) return false
+      if (Date.now() < openMs - 120000 || Date.now() >= openMs + 10000 || Date.now() >= deadline) return false
+      lastError = message
+      if (attempt === 1 || attempt % 10 === 0) {
+        console.log(`[edogawa] 预热批次 #${attempt}（${batchLabel}）：尚未开放，1 秒后重试`)
+      }
+      await new Promise(r => setTimeout(r, deps.retryDelayMs != null ? deps.retryDelayMs : 1000))
+      return true
+    }
     try {
-      // 放号前站点会用错误弹窗拒绝 Next（例：予約申込期間外のため、申込できません。）。
-      // 弹窗不关闭会盖住时间页、挡住后续点击：每次重试前先关掉它（无弹窗时直接跳过）。
-      // HTTP 会话尚无浏览器页面时无弹窗概念，跳过。
-      if (curPage) await dismissErrorModal(curPage, attempt)
       if (!timeUrl) {
-        timeUrl = await getBatchTimePageUrl(curReq, adapter, batch, platformConfig)
+        timeUrl = await doGetTimeUrl(req, adapter, batch, platformConfig)
       } else if (attempt === 1) {
         console.log(`[edogawa] 预热批次 #${attempt}（${batchLabel}）：使用预热常驻的时间选择页`)
       }
-      // 全接口链优先（2026-12-02 追加）：时间页→详情页一跳也走 HTTP
-      // （postTimeNext：GET 时间页 → 收割选格 → POST SelectTime/Next →
-      // GET 详情页），详情页提交走 submitViaApi({ html })。时间页与详情页
-      // 是 2026-11-12 放号高压下最容易卡死的两页（整页加载/渲染/填表），
-      // 接口链只传字段数据。任一步失败都落回下面的浏览器链（选格分类、
-      // 尚未开放的 2 秒重试、UI 填表回退全部沿用既有逻辑），不中断批量。
-      // 唯一例外：submitViaApi 在 Next 阶段被官网业务拒绝
-      // （kind='business'）时不回退——同一申请走 UI 必然同拒，直接判
-      // 该目标失败、换下一个（见下方分支与 api-submit 的分类注释）。
-      // 批次恒为 1 个时段（BATCH_SLOTS_PER_APPLICATION=1）；多时段批次
-      // 防御性地直接走浏览器链。
-      if (batch.length === 1) {
-        const slot = batch[0]
-        const hop = await postTimeNext({ req: curReq, timeUrl, slot })
-        if (hop.ok) {
-          const api = await submitViaApi({ req: curReq, html: hop.html, platformConfig, dryRun: !!platformConfig.RELEASE_DRY_RUN })
-          if (api.ok) {
-            console.log(`[edogawa] API 全链成功（时间页跳 + 直提）: ${batchLabel}`)
-            let apiFee = null
-            if (api.completeUrl && curPage) {
-              await curPage.goto(api.completeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
-              apiFee = await extractFee(curPage)
-            }
-            // HTTP 会话无页面时不去完成页抓费用：费用置 null，后续官网
-            // 预约同步会从预约列表对账（与 API 直提抓不到费用时一致）。
-            console.log(`[edogawa] 预热批量抢场成功（第 ${attempt} 次）: ${batchLabel}`, apiFee ? `费用 ${apiFee.total ?? '-'}円` : '')
-            return {
-              success: true,
-              message: `已提交预约: ${batchLabel}`,
-              fee: apiFee,
-              booked: [slot],
-              dropped: []
-            }
-          }
-          if (api.kind === 'dry-run') {
-            return { success: false, dryRun: true, message: `演练未提交: ${batchLabel}`, fee: null, booked: [], dropped: [{ slot, reason: '演练：Validate 通过，未提交' }] }
-          }
-          if (api.kind === 'business') {
-            // 官网业务拒绝（Next 阶段，api.message 带官网原错误）：Validate
-            // 已通过、申请数据无误，被拒只能是可用性/数量类规则，浏览器链
-            // 提交同一申请必然同拒（2026-12-02 模拟实测白耗约 24 秒）。
-            // 不回退、不重试，直接判该目标失败，由批量循环换下一个目标。
-            console.log(`[edogawa] API 直提被官网业务拒绝，不回退 UI（${batchLabel}）: ${api.message}`)
-            await evidence()
-            return {
-              success: false,
-              message: `官网业务拒绝: ${api.message}`,
-              fee: null,
-              booked: [],
-              dropped: [{ slot, reason: api.message }]
-            }
-          }
-          if (platformConfig.RELEASE_DRY_RUN) {
-            return { success: false, dryRun: false, kind: 'technical', message: `演练失败（API 直提未成功 ${api.stage}: ${api.message}）`, fee: null, booked: [], dropped: [{ slot, reason: api.message }] }
-          }
-          console.log(`[edogawa] API 直提（html）未成功（${api.stage}: ${api.message}），回退浏览器路径`)
-        } else if (platformConfig.RELEASE_DRY_RUN) {
-          // 演练下时间页跳失败 ≠ Validate 通过：不标 dryRun、不占成功名额，
-          // 业务类（选不到格=已被抢 / SelectTime Next 被拒=未开放等）标
-          // kind=business 触发替补顺位；技术类留尾部重试口径。绝不回退
-          // 浏览器提交（演练硬约束）。
-          const hopKind = (hop.stage === 'select' || hop.stage === 'next') ? 'business' : 'technical'
-          return { success: false, dryRun: false, kind: hopKind, message: `演练失败（时间页跳未成功 ${hop.stage}: ${hop.message}）`, fee: null, booked: [], dropped: [{ slot, reason: hop.message }] }
-        } else {
-          console.log(`[edogawa] API 时间页跳未成功（${hop.stage}: ${hop.message}），回退浏览器路径`)
+      const hop = await doPostTimeNext({ req, timeUrl, slot })
+      if (!hop.ok) {
+        if (await retryNotYetOpen(hop.message)) continue
+        if (hop.stage === 'select') return fail('business', hop.message)
+        if (dryRun) {
+          const hopKind = hop.stage === 'next' ? 'business' : 'technical'
+          return fail(hopKind, `演练失败（时间页跳未成功 ${hop.stage}: ${hop.message}）`, { dryRun: false })
         }
+        return fail('technical', technicalMessage(`API 时间页跳未成功（${hop.stage}: ${hop.message}）`))
       }
-      if (!curPage) {
-        // HTTP 会话形态走到这里 = 本批 API 链未成、需要 UI 回退：经
-        // ensurePage 临时拉起浏览器并登录，拿到真实 page/req 后继续
-        // 浏览器链（ensurePage 由 bookBatchesWithPreparedSession 提供；
-        // 缺失说明调用方没准备回退通道，按失败处理）。
-        if (!opts.ensurePage) throw new Error('HTTP 会话无浏览器回退通道（ensurePage 未提供）')
-        const s = await opts.ensurePage()
-        curPage = s.page
-        curReq = s.req
-      }
-      if (!curPage.url().includes('AvailabilityCheckApplySelectTime')) {
-        await curPage.goto(timeUrl, { waitUntil: 'domcontentloaded' })
-        // 快路径：不等固定 1s；时间页下一步按钮出现即继续（20s 上限）
-        await curPage.waitForSelector('.fixed-bottom ul.buttons button[class*="btn-primary"]', { state: 'attached', timeout: 20000 })
-          .catch(() => { throw new Error('时间页加载超时') })
-      }
-      // 逐个勾选批次内时段
-      let selected = []
-      const incomplete = []
-      for (const slot of batch) {
-        const sel = await selectTimeCells(curPage, slot)
-        const complete = sel.ok && (sel.expectedCount === 0 || sel.selected === sel.expectedCount)
-        if (complete) selected.push(slot)
-        else incomplete.push({ slot, reason: sel.reason || '未找到匹配的空闲时段' })
-      }
-      if (selected.length === 0) {
-        lastError = incomplete.map(g => `${g.slot.time}: ${g.reason}`).join('; ')
-        if (Date.now() < openMs) {
-          if (attempt === 1 || attempt % 30 === 0) {
-            console.log(`[edogawa] 预热批次 #${attempt}（${batchLabel}）：尚未开放（${lastError}），2 秒后重试`)
-          }
-          await waitRetry()
-          continue
-        }
-        await evidence()
-        return {
-          success: false,
-          message: `预约失败（场地/时间已变）: ${lastError}`,
-          fee: null,
-          booked: [],
-          dropped: incomplete
-        }
-      }
-      await clickNext(curPage, { fast: true })
-      // API 直提优先（放号路径专用，2026-12-02 用户拍板 B 方案）：详情页字段
-      // 收割 → Validate → Next，全程走同一 context 的 HTTP 请求，不再驱动
-      // 页面表单（2026-11-12 实战中 UI 填表是主要流程性失败点）。失败时
-      // 回退到下面的 UI 路径（fillApplyDetail+submitApply）完成本批，
-      // 不中断批量；回退后失败分类/重试沿用既有逻辑（submitApply 的结果
-      // 判断、时刻前 2 秒重试等都不变）。唯一例外：Next 阶段被官网业务
-      // 拒绝（kind='business'）不回退 UI 填表——同一申请必然同拒，直接
-      // 判该目标失败。费用：API 成功时去完成页抓
-      // extractFee，抓不到置 null（后续官网预约同步会从预约列表对账）。
-      let fee = null
-      let result = null
-      const api = await submitViaApi({ req: curReq, page: curPage, platformConfig, dryRun: !!platformConfig.RELEASE_DRY_RUN })
+      const api = await submitWithVerification({ req, slot, platformConfig, dryRun, html: hop.html, deps })
       if (api.ok) {
-        console.log(`[edogawa] API 直提成功: ${batchLabel}`)
-        if (api.completeUrl) {
-          await curPage.goto(api.completeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
-          fee = await extractFee(curPage)
-        }
-        result = { ok: true, url: api.completeUrl, note: 'API直提' }
-      } else if (api.kind === 'dry-run') {
-        return { success: false, dryRun: true, message: `演练未提交: ${batchLabel}`, fee: null, booked: [], dropped: selected.map(s => ({ slot: s, reason: '演练：Validate 通过，未提交' })).concat(incomplete) }
-      } else if (api.kind === 'business') {
-        // 官网业务拒绝（Next 阶段，api.message 带官网原错误）：与全接口链
-        // 处同一规则——UI 填表提交同一申请必然同拒，不回退、不重试，
-        // 直接判该目标失败，由批量循环换下一个目标。
-        console.log(`[edogawa] API 直提被官网业务拒绝，不回退 UI 填表（${batchLabel}）: ${api.message}`)
-        await evidence()
-        return {
-          success: false,
-          message: `官网业务拒绝: ${api.message}`,
-          fee: null,
-          booked: [],
-          dropped: selected.map(s => ({ slot: s, reason: api.message })).concat(incomplete)
-        }
-      } else if (platformConfig.RELEASE_DRY_RUN) {
-        // 演练硬约束：Validate 未通过/技术失败也绝不回退 UI 真提交；
-        // 不标 dryRun、不占名额，按技术失败处理。
-        return { success: false, dryRun: false, kind: 'technical', message: `演练失败（API 直提未成功 ${api.stage}: ${api.message}）`, fee: null, booked: [], dropped: selected.map(s => ({ slot: s, reason: api.message })).concat(incomplete) }
-      } else {
-        console.log(`[edogawa] API 直提未成功（${api.stage}: ${api.message}），回退 UI 路径`)
-        await fillApplyDetail(curPage, platformConfig)
-        fee = await extractFee(curPage)
-        result = await submitApply(curPage, { skipLoginCheck: true, fast: true })
+        console.log(`[edogawa] API 全链成功（时间页跳 + 直提）: ${batchLabel}`)
+        return { success: true, message: `已提交预约: ${batchLabel}`, fee: null, booked: [slot], dropped: [] }
       }
-      if (!result.ok) {
-        lastError = result.message
-        // 业务失败（已被预约等）不重试；放号时刻后任何失败都不重试——
-        // 时刻后失败即该时段已被约满，马上抢下一个，不在上面空转。
-        // 只有时刻前（尚未开放）才 2 秒循环等开门。
-        const businessFail = /已被预约|已被.*预约|空きがありません|空きがない|満席/.test(result.message)
-        if (!businessFail && Date.now() < openMs) {
-          if (attempt === 1 || attempt % 30 === 0) {
-            console.log(`[edogawa] 预热批次 #${attempt}（${batchLabel}）：提交失败（${lastError}），2 秒后重试`)
-          }
-          if (curPage) await dismissErrorModal(curPage, attempt)
-          await waitRetry()
-          continue
-        }
-        await evidence()
-        return {
-          success: false,
-          message: result.message,
-          fee: null,
-          booked: [],
-          dropped: selected.map(s => ({ slot: s, reason: result.message })).concat(incomplete)
-        }
+      if (api.kind === 'dry-run') {
+        return { success: false, dryRun: true, message: `演练未提交: ${batchLabel}`, fee: null, booked: [], dropped: [{ slot, reason: '演练：Validate 通过，未提交' }] }
       }
-      console.log(`[edogawa] 预热批量抢场成功（第 ${attempt} 次）: ${batchLabel}`, fee ? `费用 ${fee.total ?? '-'}円` : '')
-      return {
-        success: true,
-        message: `已提交预约: ${batchLabel}`,
-        fee,
-        booked: selected,
-        dropped: incomplete
+      if (await retryNotYetOpen(api.message)) continue
+      if (api.kind === 'business') {
+        console.log(`[edogawa] API 直提被官网业务拒绝（${batchLabel}）: ${api.message}`)
+        return fail('business', `官网业务拒绝: ${api.message}`)
       }
+      if (dryRun) {
+        return fail('technical', `演练失败（API 直提未成功 ${api.stage}: ${api.message}）`, { dryRun: false })
+      }
+      return fail('technical',
+        technicalMessage(`API 直提未成功（${api.stage}: ${api.message}）`),
+        api.noRetry ? { noRetry: true } : {})
     } catch (e) {
-      // 未开放：明细表单未出现 / Next 被拒 / 按钮不可用 / 超时 → 2 秒后重试
-      lastError = e.message
-      const notOpen = e.message.includes('未找到利用人数输入框')
-        || e.message.includes('申込按钮一直不可用')
-        || e.message.includes('Next 失败')
-        || e.message.includes('未到达时间选择页')
-        || e.message.includes('未找到该时段')
-        || e.message.includes('Timeout')
-        || e.message.includes('timeout')
-        || e.message.includes('超时')
-      if (notOpen && Date.now() < deadline && Date.now() < openMs) {
-        if (attempt === 1 || attempt % 30 === 0) {
-          console.log(`[edogawa] 预热批次 #${attempt}（${batchLabel}）：尚未开放（${e.message}），2 秒后重试`)
-        }
-        // Next 被拒 / 明细表单未出现后，站点常留一个错误弹窗在时间页上：
-        // 不关掉它，下一次选时段/点击会被遮挡。关掉后再等 2 秒重试。
-        if (curPage) await dismissErrorModal(curPage, attempt)
-        await waitRetry()
-        continue
-      }
-      await evidence()
+      if (await retryNotYetOpen(e.message)) continue
       console.log(`[edogawa] 预热批量抢场失败 (${batchLabel}):`, e.message)
-      return {
-        success: false,
-        message: e.message,
-        fee: null,
-        booked: [],
-        dropped: batch.map(s => ({ slot: s, reason: e.message }))
-      }
+      if (dryRun) return fail('technical', `演练失败（${e.message}）`, { dryRun: false })
+      return fail('technical', technicalMessage(e.message))
     }
   }
 }
@@ -1837,6 +1789,14 @@ async function bookOneBatch(page, req, adapter, batch, platformConfig, deadline,
 module.exports = {
   bookSlot,
   bookSlotViaApi,
+  bookSlotViaApiOnce,
+  isNotYetOpenMessage,
+  technicalMessage,
+  isAmbiguousSubmit,
+  parseReservationListHtml,
+  matchReservationEntry,
+  verifyBookedOnSite,
+  submitWithVerification,
   bookSlotViaBrowser,
   resolveDailyTimeUrl,
   selectionCoverage,
